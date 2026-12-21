@@ -417,7 +417,7 @@ function buildFilters(){
 
 // Filtering hides at paint time; the picker consults it too, so nothing
 // hidden can be selected.  The display cut is a percentile of |value|, per
-// cloud: MeV on the left and ADC on the right are not one scale.
+// cloud: MeV on the left and electron/us on the right are not one scale.
 function applyFilter(){
   const parts = [];
   for(const P of [S.T, S.H]){
@@ -521,7 +521,7 @@ function drawLegend(rt, rh){
   const el = document.getElementById('legend'), rows = [];
   const sw = (c, t) => `<div class="row"><span class="sw" style="background:${c}"></span><span>${t}</span></div>`;
   if(S.mode === 'energy'){
-    for(const [what, r] of [['truth: dE [MeV]', rt], ['hits: charge [ADC]', rh]]){
+    for(const [what, r] of [['truth: dE [MeV]', rt], ['hits: charge [e/µs]', rh]]){
       if(!r) continue;
       const bar = (r.diverging ? DIV_RGB.map(rgb2css) : SEQ).map(c =>
         `<span style="background:${c};width:10px;height:10px;display:inline-block"></span>`).join('');
@@ -687,7 +687,7 @@ function infoPoint(P, i){
     rows.push(['hit', `volume ${P.vol[i]} · #${P.src[i].toLocaleString()}`],
               ['py pz tick', `${P.py[i]}  ${P.pz[i]}  ${P.tick[i]}`],
               ['x y z [mm] (inferred)', `${fmt(P.pts[i*3],1)}  ${fmt(P.pts[i*3+1],1)}  ${fmt(P.pts[i*3+2],1)}`],
-              ['charge [ADC]', fmt(P.e[i], 2)], ['on sensor', P.on[i] ? 'yes' : 'no']);
+              ['charge [e/µs]', fmt(P.e[i], 2)], ['on sensor', P.on[i] ? 'yes' : 'no']);
   }
   const sem = semOf(P, i);
   rows.push(['fragment', P.frag[i] < 0 ? '—' : String(P.frag[i])],

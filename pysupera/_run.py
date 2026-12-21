@@ -281,7 +281,7 @@ def main(cfg: DictConfig) -> None:
             print(f"[run]   point source  : {_psrc}"
                   + (f"  (x from {cfg.reader.get('hit_x_from', 'nominal')}, "
                      f"energy {cfg.reader.get('hit_energy', 'charge')}, "
-                     f"charge >= {cfg.reader.get('hit_charge_threshold', 0)} ADC)"
+                     f"charge >= {cfg.reader.get('hit_charge_threshold', 0)} electron/us)"
                      if _psrc == 'hits' else ""))
 
         _n_available = len(store)

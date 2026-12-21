@@ -64,7 +64,7 @@ def decode_hits(plane) -> dict:
 
     Wire planes give ``hit_wire``; pixel planes ``hit_py`` and ``hit_pz``;
     both give ``hit_tick`` and ``hit_charge`` (the plane's own units: ENC for
-    wire, ADC for pixel).  A plane whose arrays are longer than its
+    wire, electron/us for pixel).  A plane whose arrays are longer than its
     ``group_sizes`` sum -- JAXTPC's old uint8 bug -- is refused, since every
     later group would decode at another group's cells.
     """

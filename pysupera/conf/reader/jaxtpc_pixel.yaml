@@ -67,14 +67,15 @@ point_source: hits
 hit_x_from: nominal
 
 # Drop hits carrying less than this much charge, in the units of the JAXTPC
-# hits file (ADC before format 3, electron/us in format 3), which is the
+# hits file (electron/us, the mean induced current over the tick; JAXTPC
+# documented it as ADC until December 2026), which is the
 # sensor image split by group.  0 disables
 # the cut, and 0 is the setting to keep.
 #
 # Which pixels become points is decided by the sensor image, not by this:
 # with point_source=hits a hit is kept only on a pixel the sensor file holds,
-# i.e. one whose summed response JAXTPC kept at |ADC| >= threshold_adc (7 in
-# the batch this was developed against).  That makes the cloud the model's
+# i.e. one whose summed response JAXTPC kept at |value| >= threshold_adc (7 in
+# the batch this was developed against, 20 in the format 3 campaigns).  That makes the cloud the model's
 # input image pixel for pixel.  A cut here is applied per group share, after
 # the mask, so anything above 0 leaves sensor pixels with no label.
 hit_charge_threshold: 0
