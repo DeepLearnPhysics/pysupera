@@ -19,16 +19,28 @@ therefore unique without any nearest-neighbour matching.
 
 Which pixels: the sensor image
 ------------------------------
-The hits file is the sensor image split by group: summed over groups, a
-pixel's hit charge is its sensor ADC (to the int16 storage precision).  But
-JAXTPC thresholds the *sum* -- ``|ADC| >= threshold_adc``, 7 in the batch
-this was written against -- and writes every group's share regardless, so
-about half the pixels in the hits file are ones the sensor never recorded.
+A pixel value, in the sensor and the hits alike, is the mean induced current
+over the tick in electron/us (JAXTPC documented it as ADC until December
+2026; the values were always this).  A *cell* is one pixel at one tick,
+``(py, pz, tick)`` of one volume; the sensor image is the cells with
+``|value| >= threshold_adc``.
+
+Before format 3 the hits file is the sensor image split by group: summed over
+groups, a cell's hit charge is its sensor value (to the int16 storage
+precision).  But JAXTPC thresholds the *sum* -- ``threshold_adc``, 7 in the
+batch this was written against -- and writes every group's share regardless,
+so about half the cells in the hits file are ones the sensor never recorded.
 The labels are for a model whose input is that sensor image, so the cloud is
-masked to it: a hit survives only on a pixel the sensor file holds.  The
+masked to it: a hit survives only on a cell the sensor file holds.  The
 threshold is read from the image rather than re-applied to summed hits,
-because a sum rebuilt from int16 shares lands on either side of 7 for pixels
+because a sum rebuilt from int16 shares lands on either side of 7 for cells
 right at it.
+
+A format 3 hits file stores entries on exactly the sensor's cells: on each,
+the shares above ``hits_threshold`` and always the largest (JAXTPC
+``production/save.py:select_hits``).  The mask then removes nothing, which
+:func:`check_cells_match` checks, and a cell's stored entries need not sum to
+its sensor value.
 
 The inverse transform
 ---------------------
@@ -246,7 +258,7 @@ def decode_sensor_plane(plane) -> dict:
     """
     Pixel coordinates of one plane of the JAXTPC sensor image.
 
-    The sensor file stores the pixels JAXTPC kept -- ``|ADC| >= threshold_adc``
+    The sensor file stores the cells JAXTPC kept -- ``|value| >= threshold_adc``
     on the summed response -- sorted by ``(py, pz, tick)``, as a start value
     plus cumulative int16 differences.  Only the coordinates are returned:
     the image decides *which* pixels exist, and the hits say whose they are.
@@ -288,6 +300,36 @@ def on_sensor(sensor_keys, py, pz, tick):
         return np.zeros(len(k), dtype=bool)
     pos = np.searchsorted(sensor_keys, k).clip(0, len(sensor_keys) - 1)
     return sensor_keys[pos] == k
+
+
+def check_cells_match(sensor_keys, py, pz, tick, where=""):
+    """
+    Raise unless the hits' cells are exactly the sensor's cells.
+
+    A *cell* is one pixel at one tick, ``(py, pz, tick)`` of one volume.  A
+    format 3 hits file stores an entry only on a cell of the sensor image and
+    at least one entry on every such cell (JAXTPC
+    ``production/save.py:select_hits``), so the two sets must be equal.  Only
+    the sets are compared: a cell's stored entries need not sum to its
+    sensor value, since JAXTPC drops a cell's small shares.
+
+    *sensor_keys* is the sorted :func:`pixel_key` of the sensor cells; *where*
+    names the plane in the error.
+    """
+    hit_keys = np.unique(pixel_key(py, pz, tick))
+    sensor_keys = np.asarray(sensor_keys, dtype=np.int64)
+    if len(hit_keys) == len(sensor_keys) and np.array_equal(hit_keys,
+                                                            sensor_keys):
+        return
+    only_hits = len(np.setdiff1d(hit_keys, sensor_keys, assume_unique=True))
+    only_sensor = len(np.setdiff1d(sensor_keys, hit_keys, assume_unique=True))
+    raise HitsFileError(
+        f"{where}: the hits and sensor files disagree about which cells "
+        f"exist -- {only_hits:,} of {len(hit_keys):,} hit cells are not in "
+        f"the sensor image and {only_sensor:,} of {len(sensor_keys):,} "
+        f"sensor cells have no hit.  A format 3 hits file stores entries on "
+        f"exactly the sensor's cells; the two files are not from the same "
+        f"JAXTPC run, or the selection rule changed.")
 
 
 def _select(hits, keep):
@@ -375,8 +417,8 @@ def build_hit_point_cloud(volumes, track_ids_edepsim, *,
         Readout tick length, used to put the time column in μs.
     charge_threshold : float
         Drop hits carrying less than this much charge, in the units the hits
-        file uses -- ADC, the same as the sensor image, of which the hits are
-        the per-group decomposition.  Compared against the *magnitude*,
+        file uses -- electron/us, the same as the sensor image, of which the
+        hits are the per-group decomposition.  Compared against the *magnitude*,
         matching JAXTPC's own ``encode_correspondence_csr_pixel``: the
         readout response is bipolar, and a large negative lobe is signal,
         not noise.  Applied after the sensor mask, so anything above 0 leaves

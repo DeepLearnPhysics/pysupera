@@ -21,6 +21,7 @@ from pysupera.readers.pixel_hits import (
     X_FROM,
     build_hit_point_cloud,
     calibrate_volume,
+    check_cells_match,
     verify_volume_geometry,
     window_truncation,
     decode_plane_hits,
@@ -171,6 +172,25 @@ def test_on_sensor_selects_exactly_the_sensor_pixels():
         on_sensor(sensor, [1, 1, 2, 3], [1, 1, 2, 3], [10, 11, 20, 30]),
         [True, False, True, False])
     assert not on_sensor(np.zeros(0, dtype=np.int64), [1], [1], [1]).any()
+
+
+def test_check_cells_match_compares_sets_not_entries():
+    # format 3: several groups' entries on one cell are one cell
+    sensor = np.unique(pixel_key([1, 2], [1, 2], [10, 20]))
+    check_cells_match(sensor, [1, 1, 2], [1, 1, 2], [10, 10, 20])
+    check_cells_match(np.zeros(0, dtype=np.int64), [], [], [])
+
+
+@pytest.mark.parametrize("py, pz, tick, extra, missing", [
+    ([1, 2, 3], [1, 2, 3], [10, 20, 30], 1, 0),    # a hit cell off the sensor
+    ([1], [1], [10], 0, 1),                        # a sensor cell with no hit
+    ([1, 3], [1, 3], [10, 30], 1, 1),
+])
+def test_check_cells_match_refuses_any_difference(py, pz, tick, extra, missing):
+    sensor = np.unique(pixel_key([1, 2], [1, 2], [10, 20]))
+    with pytest.raises(HitsFileError, match=rf"{extra} of .* not in the sensor "
+                                            rf"image and {missing} of 2 sensor"):
+        check_cells_match(sensor, py, pz, tick, where="entry_000000/volume_0")
 
 
 # ---------------------------------------------------------------------------

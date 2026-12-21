@@ -559,7 +559,8 @@ class JaxtpcHDF5Reader(EventReaderBase):
         self._hit_x_from = hit_x_from
         self._hit_energy = hit_energy
         self._hit_reference_tick = float(hit_reference_tick or 0.0)
-        # Drop hits below this many ADC.  The sensor image already applies
+        # Drop hits below this much charge (electron/us, the pixel value
+        # unit).  The sensor image already applies
         # the readout threshold, so anything above 0 cuts into its pixels.
         self._hit_charge_threshold = float(hit_charge_threshold or 0.0)
         if point_source == 'hits' and not sensor_path:
@@ -1482,10 +1483,18 @@ class JaxtpcHDF5Reader(EventReaderBase):
             hits['index'] = np.arange(len(hits['group']), dtype=np.int64) + csr_off
             csr_off += len(hits['group'])
             sensor = self._sensor_pixels(event_key, v)
-            # Which entries lie on a sensor pixel -- every entry, before the
-            # mask: what hit_labels' on_sensor records.
-            self._on_sensor[v] = _px.on_sensor(
-                sensor, hits['py'], hits['pz'], hits['tick'])
+            if self._format3:
+                # Format 3 stores entries on exactly the sensor's cells, so
+                # every entry is on the sensor: checked, and no on_sensor is
+                # recorded.
+                _px.check_cells_match(
+                    sensor, hits['py'], hits['pz'], hits['tick'],
+                    where=f"{event_key}/{vol_key}")
+            else:
+                # Which entries lie on a sensor pixel -- every entry, before
+                # the mask: what hit_labels' on_sensor records.
+                self._on_sensor[v] = _px.on_sensor(
+                    sensor, hits['py'], hits['pz'], hits['tick'])
             entry = {
                 'hits': hits,
                 'geom': self._pixel_geoms[v],

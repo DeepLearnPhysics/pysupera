@@ -119,13 +119,17 @@ def check_pixel_labels(labels):
     A hit off the sensor has no sensor pixel to be traced from, so it must
     carry -1; a hit on one was partitioned, so it must carry a fragment.
     Either failing means the labels and the model's input disagree about
-    which pixels exist.
+    which pixels exist.  A pixel plane without ``on_sensor`` is a format 3
+    one, whose hits all lie on the sensor (checked when it is read), so
+    every hit must be traced.
     """
     for d in labels:
-        if "on_sensor" not in d:
-            continue
         traced = d["fragment_id"] >= 0
-        on = d["on_sensor"]
+        on = d.get("on_sensor")
+        if on is None:
+            if d.get("source") != "Pixel":
+                continue
+            on = np.ones(len(traced), dtype=bool)
         stray = int((traced & ~on).sum())
         lost = int((~traced & on).sum())
         if stray or lost:

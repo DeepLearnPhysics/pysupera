@@ -305,7 +305,7 @@ independently of the colour.
 
 | colour by | encoding |
 |---|---|
-| energy | dE [MeV] on the left, hit charge [ADC] on the right, each with its own ramp; optional log |
+| energy | dE [MeV] on the left, hit charge [electron/µs] on the right, each with its own ramp; optional log |
 | semantic type | the six categorical slots in fixed order; LE points as LE scatter |
 | fragment / instance / interaction id | a stable hash, the same in both panes |
 | particle type (PDG) | the instance's PDG, fixed hues for the six commonest species |
@@ -1248,14 +1248,28 @@ still overrides them. `preset=cubic_pixel_hits` is kept as an alias for
 
 #### Which pixels: the sensor image
 
-The hits file is the sensor image split by group — summed over groups, a
-pixel's hit charge is its sensor value. But a JAXTPC before format 3 thresholds
-the *sum* (`threshold_adc`, 7 ADC here) and keeps every group's share regardless,
-so about half the pixels in such a hits file are ones the sensor never recorded.
-A format 3 hits file stores entries only on sensor pixels and not every entry of
-a pixel (JAXTPC `production/save.py:select_hits`), so there the mask removes
-almost nothing and a pixel's stored entries need not sum to its sensor value.
-Hit mode therefore keeps a hit only on a pixel the sensor file holds, which
+A **cell** is one pixel at one tick: `(py, pz, tick)` of one volume. The sensor
+image is the cells whose value passes `threshold_adc`, and a hit is one group's
+share of one cell. Pixel values — sensor and hits — are the mean induced
+current over the tick in electron/µs; JAXTPC documented them as ADC until
+December 2026, but the values were always this.
+
+Before format 3, the hits file is the sensor image split by group — summed over
+groups, a cell's hit charge is its sensor value. But JAXTPC thresholds the *sum*
+(`threshold_adc`, 7 here) and keeps every group's share regardless, so about
+half the cells in such a hits file are ones the sensor never recorded.
+
+A format 3 hits file stores entries on exactly the sensor's cells: on each, the
+shares above `hits_threshold` and always the largest one (JAXTPC
+`production/save.py:select_hits`). The reader checks that the two sets of cells
+are equal, event by event and volume by volume, and stops if they are not; it
+does not compare charge, because a cell's stored entries need not sum to its
+sensor value. Dropped shares can carry either sign, so the stored sum can come
+out above the sensor value as well as below it: over 200 events of the
+`f3_10k` pixel campaign, the cell sets matched exactly (122,854,759 cells),
+and the stored sum exceeded the sensor value on 21% of them.
+
+Hit mode keeps a hit only on a cell the sensor file holds, which
 makes the labelled cloud cover the model's input image exactly: every
 sensor pixel gets a label and no other pixel does. The run summary reports
 both sides (`Off the sensor image`, and `Sensor pixels left unlabelled` if
@@ -1263,13 +1277,14 @@ any are). This is why `reader.jaxtpc_sensor_path` is required with
 `point_source=hits`, and why it must come from the same JAXTPC run as the
 hits file — the reader checks.
 
-Several groups can share a pixel, so a sensor pixel carries on average about
-eight hits, one per group share; the mask removes only 14% of the hit
-entries, since the pixels it drops are the faint ones with few shares. Those
-are the hits `hit_labels/` marks `on_sensor = false` and labels -1.
+Before format 3, several groups can share a cell, so a sensor cell carries on
+average about eight hits, one per group share; the mask removes only 14% of the
+hit entries, since the cells it drops are the faint ones with few shares. Those
+are the hits `hit_labels/` marks `on_sensor = false` and labels -1. A format 3
+file has no such hits, so its `hit_labels/` has no `on_sensor` and every hit
+carries a label (checked when the file is written).
 
-`reader.hit_charge_threshold` (per share, in the hits file's charge unit: ADC
-before format 3, electron/µs in format 3) defaults to 0. It is applied
+`reader.hit_charge_threshold` (per share, electron/µs) defaults to 0. It is applied
 after the mask, so any positive value leaves on-sensor hits unlabelled —
 which the writer refuses.
 
@@ -1330,14 +1345,15 @@ hit_labels/volume{V}/plane{P}/        attrs: source ("U", "V", "Y" or "Pixel")
     fragment_id   int32   the fragment row the hit belongs to; -1 untraced
     instance_id   int32   the instance row; -1 untraced
     is_le         bool    the hit's fragment is a kLEScatter fragment
-    on_sensor     bool    pixel only: its pixel is in the sensor image
+    on_sensor     bool    pixel, before format 3 only: its cell is in the sensor image
     offsets       int64   per-event fenceposts
 ```
 
 `P` is JAXTPC's plane index (U, V, Y = 0, 1, 2; a pixel readout has one).
 For wire every hit is labelled by its group's owner. For pixel each hit is
 labelled by the particle it was partitioned into, and exactly the hits off
-the sensor image are -1 — checked when the file is written. A fragment row's
+the sensor image are -1 (in format 3 there are none, so no hit is) — checked
+when the file is written. A fragment row's
 `frag_inst_id` names its instance, so hit → fragment → instance needs no
 point ranges; every fragment and instance a hit names has a row.
 
@@ -1631,9 +1647,9 @@ with h5py.File(hits_path) as hits_file:
 
 groups = np.flatnonzero(frag_owner == my_fragment_id)
 hits   = np.flatnonzero(np.isin(gid, groups))          # hit (CSR entry) indices
-# pixel: this includes the groups' hits off the sensor image, which hit_labels
-# labels -1; to match it, keep hits[on[hits]] with
-# on = store.hit_labels(ev)[(0, 0)]["on_sensor"]
+# pixel before format 3: this includes the groups' hits off the sensor image,
+# which hit_labels labels -1; to match it, keep hits[on[hits]] with
+# on = store.hit_labels(ev)[(0, 0)]["on_sensor"]  (format 3 has none off it)
 ```
 
 The join is the same either way — a hit names its group, and `groups/` names

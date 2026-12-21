@@ -32,8 +32,8 @@ Layout
         fragment_id   (H,) int32           -1 where the hit is not traced
         instance_id   (H,) int32           -1 where the hit is not traced
         is_le         (H,) bool            the hit's fragment is kLEScatter
-        on_sensor     (H,) bool            pixel only: the hit's pixel is in
-                                           the sensor image
+        on_sensor     (H,) bool            pixel before format 3 only: the
+                                           hit's cell is in the sensor image
         offsets       (n_events+1,) int64  hits per event
     particles/<col>  (M,)                  see _INT32 / _INT8 / _INT64 / _FLOAT64
     particles/<kin>  (M, 4) float64        see _VEC4: [x, y, z, t] (mm, ns)
