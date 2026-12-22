@@ -37,6 +37,7 @@
 <header>
   <label>output .h5 <input type="file" id="f-out" accept=".h5"></label>
   <label>hits subset .h5 <input type="file" id="f-hit" accept=".h5"></label>
+  <label title="a second output of the same events, e.g. from an older pysupera: its first/last points are drawn hollow">before .h5 <input type="file" id="f-cmp" accept=".h5"></label>
   <label>event <select id="ev"></select></label>
   <label>colour by
     <select id="mode">
@@ -64,6 +65,10 @@
     <select id="lemode"><option value="all">show all</option><option value="hide">hide LE</option><option value="only">hide non-LE</option></select>
   </label>
   <label>show &ge; <input type="range" id="thr" min="0" max="99" step="1" value="0" style="width:90px"><span id="thrv" class="k">all</span></label>
+  <label title="first / last steps: truth pane = first_pos / last_pos, hits pane = first_pos_nominal / last_pos_nominal">first/last
+    <select id="flmode"><option value="lit" selected>highlighted</option><option value="all">all</option><option value="off">off</option></select>
+  </label>
+  <label>marker size <input type="range" id="msize" min="6" max="80" step="1" value="28" style="width:70px"><span id="msizev" class="k">28</span></label>
   <button id="fit">fit (c)</button>
   <label><input type="checkbox" id="hoverhl" checked> hover highlight (h)</label>
   <button id="unpin">clear highlight (x)</button>
@@ -106,10 +111,24 @@ import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 //   the pysupera output      pysupera-repack out.h5 out_gz.h5 -c gzip
 //   the JAXTPC hits file     pysupera-hits-subset hits.h5 hits_small.h5 -n 2
 // or, served over http:  vis_drift.html?out=out_gz.h5&hits=hits_small.h5
+// (&before=old_gz.h5 to compare first/last points; &debug exposes the state
+// as window.__vis).  The subset's events are found by events/jaxtpc_entry:
+// entry_NNNNNN (JAXTPC format 3) or event_NNN.
+//
+// First / last steps (format 4.3): the truth pane marks first_pos / last_pos,
+// the hits pane first_pos_nominal / last_pos_nominal -- the same steps placed
+// in the frame the hits are drawn in.  A first point is a green circle, a
+// last point a red square.  A second output of the same events ("before
+// .h5", e.g. from an older pysupera) adds its points as larger dashed
+// outlines, so a label that moved shows off-centre; the hover panel gives the
+// shift in mm and how far each nominal point sits from the nearest hit of
+// its group.
 
 // ---------------------------------------------------------------- state --
 const S = {
-  out:null, hit:null, ev:0, nEvents:0,
+  out:null, hit:null, cmp:null, ev:0, nEvents:0,
+  cmpCols:null, cmpIdRow:null,  // the "before" output's particle columns
+  flMode:'lit', nearCache:new Map(),
   T:null, H:null,               // the two point sets; see pointSet()
   sel:-1, dim:0.03, thrPct:0,
   pins:new Set(), hoverHL:true, // clicked ids stay lit together; hover lights one
@@ -227,13 +246,34 @@ async function loadHits(buf, name){
   S.hit = await openBytes(buf, 'hits.h5');
   if(String(attr(S.hit, 'config', 'readout_type')) === 'wire')
     return banner('This hits file is a wire readout.  Open it in vis_hits.html instead.');
-  const ek = S.hit.keys().filter(k => k.startsWith('event_')).sort();
+  // event_NNN before JAXTPC format 3, entry_NNNNNN from it
+  const ek = S.hit.keys().filter(k => k.startsWith('event_') || k.startsWith('entry_')).sort();
   if(ek.length && !has(S.hit, `${ek[0]}/volume_0/Pixel/hit_py`))
     return banner(`This hits file has no decoded hits.  Make it with\n` +
                   `    pysupera-hits-subset <JAXTPC hits file> ${name} -n 2`);
   log(`hits: ${ek.length} events`);
   rebuild();
 }
+// The "before" output only contributes its particle columns: its first/last
+// points are drawn next to the loaded output's, matched by particle id.
+async function loadCmp(buf, name){
+  const f = await openBytes(buf, 'cmp.h5');
+  const ver = String(val(f, 'format_version'));
+  const bad = unreadableFilter(f, 'particles/id');
+  if(bad) return banner(`${name} uses HDF5 filter ${bad}, which the browser cannot decode.\n` +
+                        `    pysupera-repack ${name} before_gz.h5 -c gzip`);
+  if(!has(f, 'particles/first_pos')) return banner(`${name} (format ${ver}) has no particles/first_pos.`);
+  S.cmp = f; S.cmpName = name;
+  log(`before: ${name}, format ${ver}, ${Number(val(f, 'n_events'))} events`);
+  if(S.out && Number(val(f, 'n_events')) !== S.nEvents)
+    log(`WARNING: before has ${Number(val(f, 'n_events'))} events, output ${S.nEvents}`);
+  rebuild();
+}
+document.getElementById('f-cmp').onchange = async e => {
+  const f = e.target.files[0]; if(!f) return;
+  try{ await loadCmp(await f.arrayBuffer(), f.name); }catch(err){ log('ERROR opening before: ' + err.message); }
+};
+document.getElementById('flmode').onchange = e => { S.flMode = e.target.value; paint(); };
 document.getElementById('f-out').onchange = async e => {
   const f = e.target.files[0]; if(!f) return;
   try{ await loadOut(await f.arrayBuffer(), f.name); }catch(err){ log('ERROR opening output: ' + err.message); }
@@ -247,9 +287,14 @@ document.getElementById('f-hit').onchange = async e => {
   try{
     if(q.get('out'))  await loadOut(await (await fetch(q.get('out'))).arrayBuffer(), q.get('out'));
     if(q.get('hits')) await loadHits(await (await fetch(q.get('hits'))).arrayBuffer(), q.get('hits'));
+    if(q.get('before')) await loadCmp(await (await fetch(q.get('before'))).arrayBuffer(), q.get('before'));
   }catch(err){ log('ERROR fetching: ' + err.message); }
 })();
 
+// ?debug exposes the state to the console / a test driver.
+if(new URLSearchParams(location.search).has('debug'))
+  window.__vis = {S, V, get isLit(){ return isLit; }, paint, select: k => select(k), togglePin: k => togglePin(k),
+                  markerRows: () => markerRows(), rebuild: () => rebuild()};
 document.getElementById('ev').onchange   = e => { S.ev = +e.target.value; rebuild(); };
 document.getElementById('mode').onchange = e => { S.mode = e.target.value; recolour(); };
 document.getElementById('hl').onchange   = e => { S.hl = e.target.value; S.sel = -1; S.pins.clear(); buildKeys(); recolour(); };
@@ -262,6 +307,9 @@ document.getElementById('lemode').onchange = e => { S.leMode = e.target.value; r
 document.getElementById('psize').oninput = e => {
   for(const v of Object.values(V)) if(v && v.cloud){ v.cloud.material.size = +e.target.value;
                                                       v.selCloud.material.size = +e.target.value; }
+};
+document.getElementById('msize').oninput = e => {
+  document.getElementById('msizev').textContent = e.target.value; resizeMarks();
 };
 document.getElementById('dim').oninput = e => {
   S.dim = +e.target.value; document.getElementById('dimv').textContent = S.dim.toFixed(2); paint();
@@ -285,22 +333,42 @@ function pointSet(name, n){
           le:new Uint8Array(n), key:null, visible:null, extra:{}};
 }
 
-function buildParticles(){
-  const f = S.out, ev = S.ev, eo = val(f,'events/offsets');
+function readCols(f, ev){
+  const eo = val(f,'events/offsets');
   const a = Number(eo[ev]), b = Number(eo[ev+1]);
-  const g = f.get('particles');
-  const col = nm => g.keys().includes(nm) ? sl(f,'particles/'+nm, a, b) : null;
+  const g = f.get('particles'), keys = g.keys();
+  const col = nm => keys.includes(nm) ? sl(f,'particles/'+nm, a, b) : null;
   const c = {};
   for(const k of ['id','inst_id','frag_id','interaction_id','pdg','geant4_trackid','inst_sem_type',
                   'inst_parent_id','inst_pc_start','inst_pc_end','frag_pc_start','frag_pc_end',
-                  'frag_sem_type','mass'])
+                  'frag_sem_type','frag_inst_id','mass','first_status','last_status','first_volume','last_volume'])
     c[k] = col(k);
   // Kinematics, (rows, 4): [x,y,z,t] mm ns and [px,py,pz,E] MeV, E total.
   for(const k of ['start_pos','start_mom','first_pos','first_mom','last_pos','last_mom',
                   'end_pos','end_mom'])
-    c[k] = g.keys().includes(k) ? Float64Array.from(g.get(k).slice([[a, b], [0, 4]])) : null;
-  S.cols = c; S.idRow = new Map();
-  for(let k = 0; k < c.id.length; k++) S.idRow.set(Number(c.id[k]), k);
+    c[k] = keys.includes(k) ? Float64Array.from(g.get(k).slice([[a, b], [0, 4]])) : null;
+  // The same steps in the frame the hits are drawn in, (rows, 3) mm; NaN
+  // where *_status is not 0.
+  for(const k of ['first_pos_nominal','last_pos_nominal'])
+    c[k] = keys.includes(k) ? Float64Array.from(g.get(k).slice([[a, b], [0, 3]])) : null;
+  const idRow = new Map();
+  for(let k = 0; k < c.id.length; k++) idRow.set(Number(c.id[k]), k);
+  return {c, idRow};
+}
+function buildParticles(){
+  ({c: S.cols, idRow: S.idRow} = readCols(S.out, S.ev));
+  S.cmpCols = S.cmpIdRow = null; S.nearCache.clear();
+  if(S.cmp && S.ev < Number(val(S.cmp, 'n_events'))){
+    ({c: S.cmpCols, idRow: S.cmpIdRow} = readCols(S.cmp, S.ev));
+    // Ids are rows; the same events through two pysuperas should give the
+    // same particles.  If not, the markers still match by id, but say so.
+    const a = S.cols, b = S.cmpCols;
+    const same = a.id.length === b.id.length &&
+      Array.from(a.id).every((v, k) => Number(v) === Number(b.id[k]) &&
+                                       Number(a.geant4_trackid[k]) === Number(b.geant4_trackid[k]));
+    if(!same) log(`WARNING event ${S.ev}: before and output particle tables differ ` +
+                  `(${b.id.length} vs ${a.id.length} rows); first/last matched by id`);
+  }
 }
 
 // Truth: points/flat, labels from the ranges (ownership is positional).
@@ -336,7 +404,10 @@ function buildTruth(){
 function buildHits(){
   S.H = pointSet('hits', 0);
   if(!S.hit || !S.geom || !has(S.out, 'hit_labels')) return;
-  const ekey = 'event_' + String(S.ev).padStart(3, '0');
+  // The JAXTPC entry this event came from (events/jaxtpc_entry), else its row.
+  const je = has(S.out, 'events/jaxtpc_entry') ? Number(val(S.out, 'events/jaxtpc_entry')[S.ev]) : S.ev;
+  const ekey = [`entry_${String(je).padStart(6, '0')}`, `event_${String(je).padStart(3, '0')}`]
+                 .find(k => S.hit.keys().includes(k)) || `entry_${String(je).padStart(6, '0')}`;
   if(!S.hit.keys().includes(ekey)){ log(`hits subset has no ${ekey}`); return; }
   const off = document.getElementById('offsensor').checked;
   const parts = [];
@@ -393,7 +464,12 @@ function buildKeys(){
     if(!P) continue;
     const k = new Int32Array(P.n);
     for(let i = 0; i < P.n; i++)
-      k[i] = S.hl === 'frag' ? P.frag[i] : S.hl === 'inter' ? interOf(P, i) : P.inst[i];
+      // A point in no written instance is keyed by its fragment at the
+      // instance level, so it can still be hovered, pinned and marked.  Ids
+      // are event rows, so this cannot collide: the fragment's row is not an
+      // instance.
+      k[i] = S.hl === 'frag' ? P.frag[i] : S.hl === 'inter' ? interOf(P, i)
+           : P.inst[i] >= 0 ? P.inst[i] : P.frag[i];
     P.key = k;
   }
 }
@@ -511,6 +587,7 @@ function paintSet(v, P){
 function paint(){
   updateLit();
   const t = paintSet(V.tru, S.T), h = paintSet(V.hit, S.H);
+  paintMarkers();
   drawLegend(t ? t.ramp : null, h ? h.ramp : null);
   return {t, h};
 }
@@ -539,6 +616,20 @@ function drawLegend(rt, rh){
     rows.push(`<div class="row"><span>colour = ${S.mode === 'frag' ? 'fragment' : S.mode === 'inter' ? 'interaction' : 'instance'} id</span></div>`,
               `<div class="row"><span class="k">same id, same colour, both panes</span></div>`);
   }
+  if(S.flMode !== 'off'){
+    const mk = (c, round, dashed) => `<span style="display:inline-block;width:11px;height:11px;` +
+      `border:${dashed ? '2px dashed' : '3px solid'} ${c};${round ? 'border-radius:50%;' : ''}"></span>`;
+    const n = S.flCount || {}, cnt = k => n[k] || 0;
+    rows.push(`<div class="row" style="margin-top:6px">${mk('#3fb950', true)} first ${mk('#f85149', false)} last` +
+              `${S.cmp ? ` · ${mk('#8b949e', true, true)} before` : ''}</div>`,
+              `<div class="row"><span class="k">truth: first/last_pos · hits: *_nominal</span></div>`,
+              `<div class="row"><span class="k">` +
+              (S.flMode === 'lit' && !(n.ids > 0) ? 'hover or click a particle to mark it'
+               : `marked: ${cnt('out_first')} first, ${cnt('out_last')} last` +
+                 (S.cmp ? ` · before ${cnt('cmp_first')}, ${cnt('cmp_last')}` : '') +
+                 (n.ids && !cnt('out_first') ? ` (${n.ids} particle${n.ids > 1 ? 's' : ''} lit, no first set)` : '')) +
+              `</span></div>`);
+  }
   el.innerHTML = rows.join('');
 }
 
@@ -562,6 +653,7 @@ function makeView(hostId, set){
   v.raycaster = new THREE.Raycaster(); v.pointer = new THREE.Vector2();
   v.renderer.domElement.addEventListener('mousemove', e => onMove(v, e));
   if(document.getElementById('panmode').checked) v.controls.mouseButtons.LEFT = THREE.MOUSE.PAN;
+  makeMarks(v);
   // A click pins; a drag (rotate, pan) does not.
   let down = null;
   v.renderer.domElement.addEventListener('pointerdown', e => { down = e.button === 0 ? [e.clientX, e.clientY] : null; });
@@ -630,6 +722,112 @@ function buildCloud(v, P){
   v.selCloud.renderOrder = 2; v.scene.add(v.selCloud);
 }
 
+// ---------------------------------------------------------- first / last --
+// Four marker sets per pane: {output, before} x {first, last}.  Shape and
+// colour both say which: first is a green circle, last a red square.  The
+// loaded output's marker is a thick outline with a dark halo and a dot on the
+// exact point; the "before" output's is a larger dashed outline, so the two
+// read as concentric when the label did not move.  Hollow, so the hits under
+// them stay visible; drawn over everything at a fixed screen size (its own
+// slider).
+const FL_COLOR = {first:0x3fb950, last:0xf85149};
+const CMP_SCALE = 1.4;
+function markerTex(kind, before){
+  const N = 128, c = document.createElement('canvas'); c.width = c.height = N;
+  const g = c.getContext('2d'), m = N/2, r = 48;
+  const shape = () => { g.beginPath();
+    if(kind === 'first') g.arc(m, m, r, 0, 2*Math.PI); else g.rect(m - 0.88*r, m - 0.88*r, 1.76*r, 1.76*r); };
+  g.setLineDash(before ? [18, 12] : []);
+  shape(); g.lineWidth = before ? 13 : 22; g.strokeStyle = 'rgba(0,0,0,0.85)'; g.stroke();   // halo
+  shape(); g.lineWidth = before ? 6 : 11;  g.strokeStyle = '#fff'; g.stroke();               // tinted by color
+  if(!before){ g.setLineDash([]);
+    g.beginPath(); g.arc(m, m, 11, 0, 2*Math.PI); g.fillStyle = 'rgba(0,0,0,0.85)'; g.fill();
+    g.beginPath(); g.arc(m, m, 6, 0, 2*Math.PI); g.fillStyle = '#fff'; g.fill(); }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+let TEX = null;
+const FL_SETS = [['out','first'], ['out','last'], ['cmp','first'], ['cmp','last']];
+const markSize = () => +document.getElementById('msize').value;
+function makeMarks(v){
+  if(!TEX){ TEX = {};
+    for(const [src, kind] of FL_SETS) TEX[src + '_' + kind] = markerTex(kind, src === 'cmp'); }
+  v.marks = {};
+  for(const [src, kind] of FL_SETS){
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    const m = new THREE.Points(geo, new THREE.PointsMaterial({
+      size: markSize() * (src === 'cmp' ? CMP_SCALE : 1), sizeAttenuation:false, map: TEX[src + '_' + kind],
+      color: FL_COLOR[kind], transparent:true, alphaTest:0.05, depthTest:false, depthWrite:false}));
+    m.renderOrder = src === 'cmp' ? 3 : 4; m.visible = false;
+    v.scene.add(m); v.marks[src + '_' + kind] = m;
+  }
+}
+function resizeMarks(){
+  for(const v of Object.values(V)) if(v && v.marks)
+    for(const [key, m] of Object.entries(v.marks)) m.material.size = markSize() * (key.startsWith('cmp') ? CMP_SCALE : 1);
+}
+// The rows whose markers are shown: the head rows of the highlight level
+// (instance rows, or fragment rows), marked ones only or all of them.
+// Marked = the pinned ids, else the one under the cursor -- whether or not
+// hover highlighting is on, so the markers can follow the cursor over an
+// undimmed event.
+function markLit(){
+  if(S.pins.size){ const p = S.pins; return k => p.has(k); }
+  if(S.sel >= 0){ const k0 = S.sel; return k => k === k0; }
+  return null;
+}
+function markerRows(){
+  const c = S.cols; if(!c || S.flMode === 'off') return [];
+  // Every group row carries first/last: an instance row the instance's, any
+  // other fragment row the fragment's.  inst_id / frag_id are self-markers,
+  // not membership; a fragment's instance is frag_inst_id.  At the fragment
+  // level the fragment rows are marked; at the instance and interaction
+  // levels the instance rows, plus any fragment with no instance written
+  // (frag_inst_id -1), which buildKeys keys by its fragment.
+  const isLit = markLit();
+  if(S.flMode === 'lit' && !isLit) return [];
+  const fi = c.frag_inst_id;
+  const rows = [];
+  for(let k = 0; k < c.id.length; k++){
+    const id = Number(c.id[k]);
+    const isInst = Number(c.inst_id[k]) === id, isFrag = Number(c.frag_id[k]) === id;
+    const owner = isInst ? id : fi ? Number(fi[k]) : -1;    // the row's instance
+    const want = S.hl === 'frag' ? isFrag : isInst || (isFrag && owner < 0);
+    if(!want) continue;
+    // classified as the points are: the instance's type, LE from the fragment
+    const sem = !isInst && Number(c.frag_sem_type[k]) === SEM_LE ? SEM_LE : colOf(owner, 'inst_sem_type');
+    if(S.semShow.size && !S.semShow.has(sem)) continue;
+    if(S.flMode === 'lit' && !isLit(S.hl === 'inter' ? Number(c.interaction_id[k]) : id)) continue;
+    rows.push(id);
+  }
+  return rows;
+}
+// (rows, w) column -> xyz of one id, or null when unset.
+function flPos(cols, idRow, id, name){
+  if(!cols || !cols[name]) return null;
+  const k = idRow.get(id); if(k === undefined) return null;
+  const w = name.endsWith('_nominal') ? 3 : 4, p = cols[name].subarray(k*w, k*w+3);
+  return Number.isFinite(p[0]) ? p : null;
+}
+function paintMarkers(){
+  const ids = markerRows();
+  S.flCount = {ids: ids.length};
+  for(const [v, nominal] of [[V.tru, false], [V.hit, true]]){
+    if(!v || !v.marks) continue;
+    for(const [src, kind] of FL_SETS){
+      const m = v.marks[src + '_' + kind];
+      const cols = src === 'cmp' ? S.cmpCols : S.cols, idRow = src === 'cmp' ? S.cmpIdRow : S.idRow;
+      const name = kind + '_pos' + (nominal ? '_nominal' : '');
+      const xyz = [];
+      if(cols) for(const id of ids){ const p = flPos(cols, idRow, id, name); if(p) xyz.push(p[0], p[1], p[2]); }
+      m.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(xyz), 3));
+      m.geometry.computeBoundingSphere();
+      m.visible = xyz.length > 0;
+      if(!nominal) S.flCount[src + '_' + kind] = xyz.length / 3;
+    }
+  }
+}
+
 function fitView(){
   // Both panes framed on the union, so the displacement is not normalised away.
   const mn = [1e30,1e30,1e30], mx = [-1e30,-1e30,-1e30];
@@ -695,7 +893,13 @@ function infoPoint(P, i){
             ['interaction', interOf(P, i) < 0 ? '—' : String(interOf(P, i))],
             ['semantic type', SEM[sem] ? `${SEM[sem]} <span class="k">(${sem})</span>` : '—'],
             ['instance pdg', pdgName(pdgOf(P, i))]);
-  if(S.hl !== 'inter') rows.push(...kinRows(S.hl === 'frag' ? P.frag[i] : P.inst[i]));
+  // the instance's first/last, or the fragment's (fragment highlight, or a
+  // fragment in no instance)
+  const gid = S.hl === 'frag' || P.inst[i] < 0 ? P.frag[i] : P.inst[i];
+  if(gid >= 0){
+    rows.push(['first/last of', `${gid === P.inst[i] && S.hl !== 'frag' ? 'instance' : 'fragment'} ${gid}`]);
+    rows.push(...kinRows(gid));
+  }
   const el = document.getElementById('pinfo');
   el.innerHTML = '<table>' + rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('') + '</table>';
   el.style.display = 'block';
@@ -721,10 +925,64 @@ function kinRows(gid){
   else {
     out.push(['first [mm]', `${xyz(fp)}  (+${fmt(Math.hypot(fp[0]-sp[0], fp[1]-sp[1], fp[2]-sp[2]), 1)})`],
              ['|p| · E first', pe(q('first_mom'))]);
+    out.push(...flRows(Number(gid), 'first'));
     if(Number.isNaN(lp[0])) out.push(['last', '— (shower)']);
-    else out.push(['last [mm]', xyz(lp)], ['|p| · E last', pe(q('last_mom'))]);
+    else { out.push(['last [mm]', xyz(lp)], ['|p| · E last', pe(q('last_mom'))]);
+           out.push(...flRows(Number(gid), 'last')); }
   }
   return out;
+}
+
+// The label-quality rows for one first/last point: where the nominal point
+// is, how far it sits from the nearest hit of the same particle (x in ticks,
+// y z in pitches), and how far both points moved from the "before" file.
+// Hits are cell centres, so even a perfect label lands anywhere within half a
+// cell of its nearest hit: that row flags gross misplacement (beyond 0.5
+// tick or pitch, i.e. outside the hit cloud), not a sub-cell shift.  A
+// sub-cell shift shows in the "vs before" rows.
+function flRows(gid, kind){
+  const out = [], name = kind + '_pos';
+  const st = S.cols[kind + '_status'] ? Number(S.cols[kind + '_status'][S.idRow.get(gid)]) : null;
+  const nom = flPos(S.cols, S.idRow, gid, name + '_nominal');
+  const xyz = v => `${fmt(v[0],2)}  ${fmt(v[1],2)}  ${fmt(v[2],2)}`;
+  if(nom) out.push([`${kind} nominal [mm]`, xyz(nom)]);
+  else if(S.cols[name + '_nominal']) out.push([`${kind} nominal`, `— <span class="k">(status ${st})</span>`]);
+  if(nom){
+    // the hits of the instance on an instance row (unless highlighting
+    // fragments), else of the fragment
+    const r = S.idRow.get(gid);
+    const byFrag = S.hl === 'frag' || Number(S.cols.inst_id[r]) !== gid;
+    const nh = nearestHit(gid, nom, byFrag);
+    if(nh){ const g = S.geom[nh.vol];
+      out.push([`${kind} → nearest hit`, `Δx ${fmt(nh.d[0]/g.mm_per_tick, 2)} tick · Δy ${fmt(nh.d[1]/g.pitch_mm, 2)} · ` +
+                `Δz ${fmt(nh.d[2]/g.pitch_mm, 2)} pitch <span class="k">(${nh.n} hits)</span>`]); }
+  }
+  if(S.cmpCols){
+    const dv = (a, b) => (a && b) ? `Δ ${fmt(a[0]-b[0],3)} ${fmt(a[1]-b[1],3)} ${fmt(a[2]-b[2],3)} ` +
+                                    `<span class="k">|${fmt(Math.hypot(a[0]-b[0], a[1]-b[1], a[2]-b[2]), 3)}|</span>`
+                                  : (a || b) ? (b ? 'unset now' : 'unset before') : '—';
+    out.push([`${kind} vs before [mm]`, dv(flPos(S.cols, S.idRow, gid, name), flPos(S.cmpCols, S.cmpIdRow, gid, name))]);
+    if(S.cmpCols[name + '_nominal'])
+      out.push([`${kind} nominal vs before`, dv(nom, flPos(S.cmpCols, S.cmpIdRow, gid, name + '_nominal'))]);
+  }
+  return out;
+}
+// Nearest hit owned by gid (at the highlight level) to a nominal point;
+// cached per (gid, point) since the hover asks repeatedly.
+function nearestHit(gid, p, byFrag){
+  const H = S.H; if(!H || !H.n || !S.geom) return null;
+  const ck = `${byFrag ? 'f' : 'i'}:${gid}:${p[0]}:${p[1]}:${p[2]}`;
+  if(S.nearCache.has(ck)) return S.nearCache.get(ck);
+  const own = byFrag ? H.frag : H.inst;
+  let best = -1, bd = Infinity, n = 0;
+  for(let i = 0; i < H.n; i++){
+    if(own[i] !== gid) continue; n++;
+    const dx = H.pts[i*3]-p[0], dy = H.pts[i*3+1]-p[1], dz = H.pts[i*3+2]-p[2], d = dx*dx + dy*dy + dz*dz;
+    if(d < bd){ bd = d; best = i; }
+  }
+  const r = best < 0 ? null : {vol: H.vol[best], n,
+    d: [p[0]-H.pts[best*3], p[1]-H.pts[best*3+1], p[2]-H.pts[best*3+2]]};
+  S.nearCache.set(ck, r); return r;
 }
 
 // One key drives both panes; that is the link being shown.
@@ -732,12 +990,23 @@ function select(key){
   key = Number(key);
   if(key === S.sel) return;
   S.sel = key;
-  if(S.pins.size || !S.hoverHL) return;   // the hover does not change what is lit
+  if(S.pins.size) return;                 // the hover does not change what is lit
+  if(!S.hoverHL){                         // nor the colours, but the markers follow it
+    if(S.flMode === 'lit'){ paintMarkers(); drawLegend(S.T && S.T.ramp, S.H && S.H.ramp); }
+    return;
+  }
   const {t, h} = paint();
-  const lvl = S.hl === 'frag' ? 'fragment' : S.hl === 'inter' ? 'interaction' : 'instance';
   statusEl.innerHTML = key < 0 ? `<span class="k">not traced to a particle</span>`
-    : `<b>${lvl} ${key}</b>   <span class="k">truth voxels</span> <span class="v">${(t ? t.nSel : 0).toLocaleString()}</span>` +
+    : `<b>${keyName(key)}</b>   <span class="k">truth voxels</span> <span class="v">${(t ? t.nSel : 0).toLocaleString()}</span>` +
       `   <span class="k">hits</span> <span class="v">${(h ? h.nSel : 0).toLocaleString()}</span>`;
+}
+
+// What a key is: at the instance level, a fragment in no instance stands in
+// for one (buildKeys), and is named as such.
+function keyName(key){
+  if(S.hl === 'frag') return `fragment ${key}`;
+  if(S.hl === 'inter') return `interaction ${key}`;
+  return colOf(key, 'inst_id') === key ? `instance ${key}` : `fragment ${key} (no instance)`;
 }
 
 // Click (not drag) pins the id under the cursor, or unpins it.
@@ -749,9 +1018,8 @@ function togglePin(key){
 function clearPins(){ S.pins.clear(); showPins(); }
 function showPins(){
   const {t, h} = paint();
-  const lvl = S.hl === 'frag' ? 'fragment' : S.hl === 'inter' ? 'interaction' : 'instance';
   if(!S.pins.size){ statusEl.innerHTML = `<span class="k">nothing pinned</span>`; return; }
-  statusEl.innerHTML = `<b>pinned ${lvl}${S.pins.size > 1 ? 's' : ''} ${[...S.pins].join(', ')}</b>` +
+  statusEl.innerHTML = `<b>pinned ${[...S.pins].map(keyName).join(', ')}</b>` +
     `   <span class="k">truth voxels</span> <span class="v">${(t ? t.nSel : 0).toLocaleString()}</span>` +
     `   <span class="k">hits</span> <span class="v">${(h ? h.nSel : 0).toLocaleString()}</span>` +
     `\n<span class="k">click again to unpin · x clears</span>`;

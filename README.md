@@ -33,6 +33,8 @@ A Python library for grouping simulated LArTPC particles into physics partitions
    - [Reading points](#reading-points)
    - [Which particles are stored](#which-particles-are-stored)
    - [Particle columns](#particle-columns)
+   - [Kinematics](#kinematics)
+   - [Nominal positions (4.3)](#nominal-positions-43)
    - [Interaction columns](#interaction-columns)
    - [Identifying primaries](#identifying-primaries)
    - [ID conventions](#id-conventions)
@@ -218,7 +220,7 @@ them as URL parameters when the files are served over HTTP.
 |---|---|---|---|
 | EDepSim only | `vis_force.html` | the output | `?file=out_gz.h5` |
 | JAXTPC wire | `vis_hits.html` | the output **and** a hits subset | `?out=out_gz.h5&hits=hits_small.h5` |
-| JAXTPC pixel | `vis_drift.html` | the output **and** a hits subset | `?out=out_gz.h5&hits=hits_small.h5` |
+| JAXTPC pixel | `vis_drift.html` | the output **and** a hits subset; optionally a second output to compare | `?out=out_gz.h5&hits=hits_small.h5&before=old_gz.h5` |
 
 The viewers read HDF5 through **h5wasm, which decodes gzip only**, so both
 inputs have to be prepared first:
@@ -237,14 +239,17 @@ the same order as the file's CSR, so row *k* lines up with entry *k* of the
 output's `hit_labels`. It finds planes structurally and copies `config`, so
 it needs no flag to tell wire from pixel. `--centres-only` keeps just the
 group centres, for a much smaller file when the per-hit rows are not needed.
-It reads the pre-format-3 CSR names (`center_*`, `delta_*`, `charges_*`); from a
-format 3 hits file it copies only `group_ids`.
+It reads both CSR layouts: format 3 (`group_center_*` plus `offset_*`, charge
+times the plane's `scale_factor`, events named `entry_NNNNNN`) and the older
+one (`center_*`, `delta_*`, `charges_*`, events named `event_NNN`).
+`vis_drift.html` finds the event by the output's `events/jaxtpc_entry`.
 
 The viewers read format 4.x (and `vis_force.html` also 2.x), and refuse a 3.x
 output with a note to regenerate it. They take LE from the fragment, as the
 format does, and their hover panels show the selected row's kinematics: mass,
 kinetic energy at creation and destruction, the start and end positions, and
-on an instance row the instance's first and last point with `|p|` and `E`.
+the group's first and last point with `|p|` and `E` — the instance's, or the
+fragment's when highlighting fragments.
 
 #### `vis_force.html` — EDepSim only
 
@@ -315,7 +320,30 @@ The semantic-type strip filters classes in and out of both panes, the
 **show ≥** slider per pane hides the faintest points by percentile, showing
 the absolute value it lands on. By default only on-sensor hits are drawn —
 the ones the model sees; **off-sensor hits** adds the rest, which carry no
-label (`-1`) and are drawn grey.
+label (`-1`) and are drawn grey. (A format 3 output has no `on_sensor`: its
+hit cells are exactly the sensor's, so every hit is drawn.)
+
+**First and last points.** The truth pane marks `first_pos` / `last_pos`, the
+hits pane `first_pos_nominal` / `last_pos_nominal` — the same steps, placed
+where the image draws them (see [Nominal positions](#nominal-positions-43)).
+A first point is a green circle, a last point a red square, each with a dot
+on the exact position; **marker size** sets them apart from the point size.
+**first/last** marks the highlighted groups (hovered or pinned), all of them,
+or none; the level follows **highlight**: instance rows at the instance
+level, fragment rows at the fragment level. A fragment in no written
+instance stands in for one at the instance level, so it can still be
+hovered, pinned and marked. The legend counts what is marked.
+
+**before .h5** (or `?before=`) loads a second output of the same events —
+from an older pysupera, say — and draws its points as larger dashed
+outlines of the same shapes, so a label that did not move sits centred in
+its outline. The hover panel adds, per point, the nominal position, the
+shift from the before file in mm, and the offset to the nearest hit of the
+same group in ticks and pitches. Hits are cell centres, so even a perfect
+label lies anywhere within half a cell of its nearest hit: that row flags a
+point outside its hits, not a sub-cell shift, which the before/after rows
+show. `?debug` exposes the viewer's state as `window.__vis` for scripted
+checks.
 
 #### Highlighting
 
@@ -677,7 +705,25 @@ with read_events("output.h5") as store:
 ## Output File Format
 
 `run_pysupera` writes a single HDF5 file. This section describes format
-**4.2.0**, recorded in the scalar dataset `format_version`.
+**4.3.0**, recorded in the scalar dataset `format_version`.
+
+4.3.0 adds columns and the root attribute `nominal_geometry`, and changes how
+two first/last points are chosen:
+
+- **Endpoints and vertices in the hits' frame.** `first_pos_nominal` /
+  `last_pos_nominal` and `vertex_nominal` place the same points where the
+  pixel readout draws them, drift shift included, with a volume and a status
+  per point (see [Nominal positions](#nominal-positions-43)). The physical
+  columns are unchanged. A 4.2 file has none of these and reads as before.
+- **A step counts only if its own charge was recorded** (JAXTPC format 3):
+  besides its group having left hits, the step's charge must reach a readout
+  plane inside the window (`step_deposit/in_window`). On 5 events this moves
+  2 of 24,367 first and 5 of 23,559 last points, all by under 1.2 mm.
+- **A Michel or delta group ends with its electron**: the latest step, in
+  the touching cluster it starts, of the electron or a knock-on of it — never
+  of what its photons produced. On 5 events this moves 9 of 19 Michel last
+  points, by 88–626 mm, off a bremsstrahlung or annihilation photon's product
+  (see [Kinematics](#kinematics)).
 
 4.2.0 changes two things, and adds the root attribute `points_energy`
 (see [Root attributes](#root-attributes)):
@@ -771,7 +817,7 @@ rows); a group's track is its first step's.
 ### Layout
 
 ```
-format_version   scalar str   "4.2.0"
+format_version   scalar str   "4.3.0"
 n_events         scalar int64
 events/offsets   (n_events+1,) int64   particle rows per event
 events/input, input_event, jaxtpc_entry  where each event came from    } 4.1;
@@ -783,7 +829,10 @@ points/flat      (N, C) float32        one row per voxel (or deposit)
 points/columns   (C,) str              its column names
 particles/<col>  (M,)
 particles/<kin>  (M, 4) float64       kinematics; see below
-inter/<col>      (K,)
+particles/first_pos_nominal, last_pos_nominal  (M, 3) float32      } 4.3: in
+particles/first_volume, last_volume, first_status, last_status (M,) int8 } the
+inter/<col>      (K,)                                                    } hits'
+inter/vertex_nominal (K, 3) float32; vertex_volume, vertex_status (K,) int8 } frame
 groups/          JAXTPC group -> owning fragment            } JAXTPC
 hit_labels/volume{V}/plane{P}/  per hit of that plane       } input
 issues/          what the run noticed but did not stop for; see below
@@ -814,10 +863,11 @@ but the points stored are the true deposits behind them.
 | `hit_x_from` | partitioning, `point_source=hits` | `nominal` (x from the drift tick, t0 at the beam time) or `true_t0`; see [`reader.hit_x_from`](#the-drift-coordinate--readerhit_x_from) |
 | `readout_type` | `hit_labels/` | `pixel` or `wire`: the JAXTPC readout whose hits are labelled |
 | `pixel_geometry` | `hit_labels/` | JSON, one entry per volume: the anode, pitch, drift velocity and tick the hits were placed with; `vis_drift.html` uses it |
+| `nominal_geometry` | the `*_nominal` columns | JSON list, one entry per input (`events/input`): `ranges_mm` and `drift_direction` per volume, `velocity_mm_us`, `x_offset_mm`, and `x_offset_measured` — the drift-offset measurement (`x_offset_mm`, `n_groups`, `sd_mm`, `y_bias_mm`, `z_bias_mm`, `event`) or null; null for an input without readout geometry. See [Nominal positions](#nominal-positions-43) |
 | `n_issues` | `issues/` | rows in `issues/`; per code in `issues.attrs["n_<name>"]` |
 
 Attributes that do not apply to a run are not written: a plain EDepSim run
-has no `hit_*`, `readout_type` or `pixel_geometry`.
+has no `hit_*`, `readout_type`, `pixel_geometry` or `nominal_geometry`.
 
 Every dataset is plain HDF5 — no pysupera code is needed to read it. The
 compression filters (LZ4, and bitshuffle+LZ4 for `points/flat` and
@@ -980,8 +1030,11 @@ without them.
 | `mass` | float64 | rest mass [MeV/c²] |
 | `start_pos`, `start_mom` | float64 (M, 4) | at creation |
 | `first_pos`, `first_mom` | float64 (M, 4) | group rows: the start of the group's first counted step — the instance's on an instance row, the fragment's on any other fragment row |
-| `last_pos`, `last_mom` | float64 (M, 4) | group rows: the end of its last counted step; NaN for a shower |
+| `last_pos`, `last_mom` | float64 (M, 4) | group rows: the end of its last counted step; NaN for a shower. A Michel or delta group ends with its electron: the latest step, in its head fragment, of the electron or a knock-on of it -- not of what its photons produced, even touching; NaN if the electron left no counted step there |
 | `end_pos`, `end_mom` | float64 (M, 4) | at destruction |
+| `first_pos_nominal`, `last_pos_nominal` | float32 (M, 3) | 4.3: `first_pos` / `last_pos` where the pixel readout draws them, [x, y, z] mm; NaN unless the status is 0 (see [Nominal positions](#nominal-positions-43)) |
+| `first_volume`, `last_volume` | int8 | 4.3: the volume holding the true position; -1 none |
+| `first_status`, `last_status` | int8 | 4.3: 0 ok, 1 outside every volume, 2 no position (no point, e.g. a shower's last), 3 no readout geometry |
 
 A particle carries up to three classifications — its own, its fragment's and
 its instance's — because merging reclassifies. A `kLEScatter` particle that
@@ -1008,10 +1061,12 @@ other fragment row holds its fragment's (4.2); every other row has NaN. One
 set of columns serves both levels because an instance's head fragment is
 the whole instance unless the instance holds other non-LE fragments. Where
 it does, the head fragment's own values are not stored. On 30 pixel events
-that changes `last_*` for 41% of Michel instances and 3% of delta-ray
-instances, which have brems showers (median 26 and 24 cm), and `first_*`
-for 2% of showers whose head fragment the readout did not see; tracks and
-LE blobs never differ. Filling the fragment rows costs space: on 200 events
+that once changed `last_*` for 41% of Michel instances and 3% of delta-ray
+instances, which have brems showers (median 26 and 24 cm); since 4.3 a
+Michel or delta instance takes its last point from the head fragment itself
+(below), so that difference is gone. `first_*` still differs for 2% of
+showers, whose head fragment the readout did not see; tracks and LE blobs
+never differ. Filling the fragment rows costs space: on 200 events
 the output grows 17% with pixel hits and 47% with EDepSim deposits, since
 those rows held NaN before (which compresses to nearly nothing), and 96% of
 them are LE blobs. The rows themselves are the same. They are made after the groups exist, from the
@@ -1023,8 +1078,12 @@ deposits the group collected ([`pysupera.kinematics`](pysupera/kinematics.py);
   where the truth cloud puts it. So steps follow their deposits through
   defragmentation, absorption and shower merging, as the points do.
 - Only *counted* steps are used — the root attribute `kinematics_steps`:
-  `visible` with JAXTPC (the step's group left an entry on a readout plane),
-  `all` with plain EDepSim — and of those only the steps of a Geant4 particle
+  `visible` with JAXTPC, `all` with plain EDepSim. Visible means the step's
+  group left an entry on a readout plane and, with format 3 input, that the
+  step's own charge reached a plane inside the readout window
+  (`step_deposit/in_window`, 4.3): a group can be in the image while its
+  earliest or latest step arrived after the window closed, and such a step is
+  not in the image. Of the counted steps, only those of a Geant4 particle
   that has a non-LE member in the instance. A blob absorbed from an
   unrelated particle is part of the picture but not of the trajectory, and
   can be later than all of it. A photon's conversion pair counts as non-LE
@@ -1039,6 +1098,21 @@ deposits the group collected ([`pysupera.kinematics`](pysupera/kinematics.py);
   and `t` by the matching `dx/2 / (βc)`. The momentum is the step's own `|p|`
   along its direction, with the mass of the particle that made the step — so
   `first_mom`'s E can be below the row's own `mass`.
+- A **`kMichel` or `kDelta`** group ends where its electron's picture ends
+  (4.3): `last` is the latest counted step, in its head fragment — the
+  touching cluster the electron starts — of the electron itself or of a
+  charged descendant reached without passing through a photon (a knock-on
+  attached to it). What a bremsstrahlung or annihilation photon produced is
+  left out even when it touches: a separated photon cluster is another
+  fragment, and a Compton electron landing next to the track deposits a
+  fraction of a nanosecond later, which no image resolves, at its own tip.
+  On 5 pixel events the old rule put 9 of 19 Michel last points 88–626 mm
+  from the electron's end, on such products; now 15 are within 0.1 mm of it,
+  one within 4.4 mm, and 3 are its last step inside the detector, which it
+  leaves. If the electron left no counted step there, `last_*` is NaN.
+  Step times are float32, which cannot separate steps 0.06 ns apart at
+  10⁶ ns: a tie goes to the electron's own step, then to the later record
+  (within a track the records are in time order).
 - A **`kShower`** instance has no well-defined last point: `last_*` is NaN.
   When a photon heads it and its pair made the first counted step,
   `first_mom` is the pair's summed creation momentum: the photon's energy
@@ -1053,6 +1127,58 @@ deposits the group collected ([`pysupera.kinematics`](pysupera/kinematics.py);
 All float64, although the input is float32, so that `E − mass` keeps a slow
 nucleus's kinetic energy: a float32 E for ⁴⁰Ar resolves only ~2 keV.
 
+### Nominal positions (4.3)
+
+`first_pos` / `last_pos` and the vertex are true positions. A pixel image does
+not show true positions: it draws a deposit made at time `t` displaced along
+the drift by `v·t`, as if every interaction happened at `t = 0` (see
+[`reader.hit_x_from`](#the-drift-coordinate--readerhit_x_from)), so a late
+particle's track — a cosmic, a pile-up muon — sits up to metres from its
+true place, and one crossing the cathode splits in two, its halves moved in
+opposite directions. A point model learns from the image, so its labels have
+to be where the image puts the particle. `first_pos_nominal`,
+`last_pos_nominal` and `vertex_nominal` are those points in that frame
+([`pysupera.nominal`](pysupera/nominal.py)):
+
+```
+x_nominal = x − drift_direction · v · t + drift_direction · x_offset
+y_nominal = y,   z_nominal = z
+```
+
+with `t` the point's own Geant4 time and the volume the one holding the true
+position (JAXTPC's half-open ranges). Each endpoint is moved with its volume's
+drift direction, so a cathode-crossing particle's first and last points land
+on the two pieces the image shows.
+
+**`x_offset` is measured, not assumed.** A hit's x comes from its tick index,
+and the charge a deposit leaves is centred about half a tick from its arrival
+in that coordinate, plus a little for the response shape. Without the
+correction every nominal point would sit half a tick off its own hits — more
+than a sub-pixel point model resolves. On the first event of each input with
+at least 200 usable groups (≥ 10 hits, every step's charge inside the
+window), pysupera compares each group's hit-charge centroid with its
+deposits' charge-weighted nominal centroid and takes the median shift along
+the drift. On the f3_10k pixel campaign: **0.459 mm (0.57 tick) toward the
+anode** in both volumes, spread 0.08 mm over 42,419 groups, y and z unbiased
+(< 0.002 mm). A transverse bias above 0.05 mm stops the run instead, since a
+shift along x cannot correct it. The run prints the measurement
+(`[run] drift offset ...`) and records it per input in the root attribute
+`nominal_geometry`. Until it is made — or for a non-format-3 input — the
+reader reports no geometry, and the points get status 3 rather than ones
+half a tick off.
+
+The rest of the geometry comes from the hits file's `config`
+(`volume_ranges`, `drift_direction`, `velocity_cm_us`); a stated
+`pixel_pitch_mm`, `pixel_drift_direction` or `drift_velocity_mm_us` that
+disagrees with it stops the run. **Space charge is not supported**: a file
+simulated with `include_sce` is refused, since its distortion moves the
+transverse position too and needs the map JAXTPC applied.
+
+`*_status`: 0 ok; 1 the true position is in no volume; 2 no position (no
+point at all, such as a shower's last); 3 no readout geometry (plain EDepSim,
+pre-format-3 JAXTPC, or before the offset is measured). The nominal columns
+are NaN unless the status is 0. `*_volume` is the volume, -1 for none.
+
 ### Interaction columns
 
 | Column | dtype | Meaning |
@@ -1064,6 +1190,8 @@ nucleus's kinetic energy: a float32 E for ⁴⁰Ar resolves only ~2 keV.
 | `reaction` | str | generator reaction label, copied from EDepSim |
 | `part_start`, `part_end` | int32 | its particle rows |
 | `pc_start`, `pc_end` | int64 | its points |
+| `vertex_nominal` | float32 (K, 3) | 4.3: the vertex where the pixel readout draws it, as `first_pos_nominal` |
+| `vertex_volume`, `vertex_status` | int8 | 4.3: as `first_volume` / `first_status` |
 
 Interactions that no stored particle references are dropped and the survivors
 renumbered. `interaction_id` is the index after renumbering, which is what a
@@ -1384,7 +1512,10 @@ exactly the hits off the sensor image.
 This and the next few settings shape the cloud a pixel run *partitions*; none
 of them changes what is stored, since `points/flat` holds the true deposits
 at their true positions. `vis_drift.html` computes the nominal x of every hit
-itself, from the `pixel_geometry` root attribute the run writes.
+itself, from the `pixel_geometry` root attribute the run writes. The 4.3
+`*_nominal` endpoint columns are in this `nominal` frame, plus the measured
+drift offset (see [Nominal positions](#nominal-positions-43)), whatever
+`hit_x_from` the partitioning used.
 
 `y` and `z` are pure geometry and invert exactly, to half a pixel. `x` is
 drift time, and a tick counts from the start of the readout window — so it

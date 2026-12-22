@@ -4,9 +4,11 @@ Extract a viewer-sized slice of a JAXTPC hits file.
 The viewers draw one row per hit, so by default every CSR entry is decoded
 (:func:`decode_hits`) and written with each plane's per-group centres; the raw
 CSR arrays (``charges_i16``, ``delta_*``) are left behind.  ``--centres-only``
-keeps just the centres, a small fraction of the size.  Only the pre-format-3
-names are read: from a format 3 hits file (``group_center_*``, ``offset_*``,
-``charge``) only ``group_ids`` is copied.
+keeps just the centres, a small fraction of the size.  Both CSR layouts are
+decoded: before format 3, ``center_*`` + ``delta_*`` with the charge relative
+to ``peak_charges``; format 3, ``group_center_*`` + ``offset_*`` with an
+absolute ``charge`` times its ``scale_factor``.  The decoded rows have the same
+names either way, so a viewer need not know which it got.
 
 Which centres those are depends on the readout JAXTPC simulated:
 
@@ -71,6 +73,8 @@ def decode_hits(plane) -> dict:
     import numpy as np
     sizes = plane["group_sizes"][:].astype(np.int64)
     n = int(sizes.sum())
+    if "offset_time" in plane:
+        return _decode_hits3(plane, sizes, n)
     if len(plane["delta_times"]) != n:
         raise ValueError(
             f"{plane.name}: group_sizes sums to {n:,} but the CSR holds "
@@ -92,6 +96,27 @@ def decode_hits(plane) -> dict:
         peak = np.repeat(plane["peak_charges"][:].astype(np.float32), sizes)
         out["hit_charge"] = (np.abs(peak) * plane[key][:n].astype(np.float32)
                              / np.float32(_CHARGE[key])).astype(np.float32)
+    return out
+
+
+def _decode_hits3(plane, sizes, n) -> dict:
+    """:func:`decode_hits` for a format 3 plane (``group_center_*``, ``offset_*``)."""
+    import numpy as np
+    if len(plane["offset_time"]) != n:
+        raise ValueError(
+            f"{plane.name}: group_sizes sums to {n:,} but the CSR holds "
+            f"{len(plane['offset_time']):,} entries")
+    rep = lambda name: np.repeat(plane[name][:].astype(np.int32), sizes)
+    off = lambda name: plane[name][:n].astype(np.int32)
+    out = {"hit_tick": (rep("group_center_time") + off("offset_time")).astype(np.int16)}
+    if "group_center_wire" in plane:
+        out["hit_wire"] = (rep("group_center_wire") + off("offset_wire")).astype(np.int16)
+    else:
+        out["hit_py"] = (rep("group_center_py") + off("offset_py")).astype(np.int16)
+        out["hit_pz"] = (rep("group_center_pz") + off("offset_pz")).astype(np.int16)
+    c = plane["charge"]
+    out["hit_charge"] = (c[:n].astype(np.float64)
+                         * float(c.attrs["scale_factor"])).astype(np.float32)
     return out
 
 
@@ -136,8 +161,9 @@ def extract(src: str, dst: str, n_events: int = 3, level: int = 4,
                     planes.add(plane)
                     # A plane that carries only its centres (a subset of a
                     # subset, a hand-made file) has no hits to decode.
-                    if hits and all(k in vg[plane] for k in
-                                    ("group_sizes", "delta_times", "center_times")):
+                    if hits and "group_sizes" in vg[plane] and (
+                            all(k in vg[plane] for k in ("delta_times", "center_times"))
+                            or "offset_time" in vg[plane]):
                         for name, arr in decode_hits(vg[plane]).items():
                             fout.create_dataset(
                                 f"{ek}/{vol}/{plane}/{name}", data=arr,
