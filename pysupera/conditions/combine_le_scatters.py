@@ -25,16 +25,20 @@ define the merged groups.
 
 Representative selection
 ------------------------
-Within each LEScatter group the particle with the **largest point cloud** is
-chosen as the representative (i.e. its scalar attributes — id, pdg, sem_type,
-ancestry — survive).  Point clouds of all group members are concatenated onto
-the representative.
+Within each LEScatter group the particle **created earliest** (Geant4 start
+time, ``creation_time``) is chosen as the representative (i.e. its scalar
+attributes — id, pdg, sem_type, ancestry — survive), and on equal times the
+smaller id.  Point clouds of all group members are concatenated onto the
+representative.
 
-Tie-breaking rule
------------------
-If two candidates have equal point-cloud sizes, the one with the higher
-**energy sum** (column ``PointFeature.energy = 4``) is kept as representative.
-If the column is absent the energy is treated as zero.
+The representative matters beyond its id: ``AbsorbLEScatter`` and the
+instance building read the group's genealogy from it.  An ancestor is
+created before its descendants, so a photon, not its photoelectron,
+represents a group holding both, and the group follows the photon into its
+shower.  The choice is made once per group of touching pieces
+(:meth:`CombineLEScatters.post_filter`), not pair by pair: merging pairs one
+after another would let the order they are applied in decide which piece
+ends up representing the group.
 """
 from __future__ import annotations
 
@@ -43,7 +47,7 @@ from typing import Dict, List, Tuple, TYPE_CHECKING
 import numpy as np
 
 from .base import PartitionConditionBase
-from ..utils import SemanticType, PointFeature
+from ..utils import SemanticType
 
 if TYPE_CHECKING:
     from ..partitioner import ParticlePartitioner
@@ -54,48 +58,17 @@ if TYPE_CHECKING:
 # Module-level helper
 # ---------------------------------------------------------------------------
 
-def _le_direction(a: 'Particle', b: 'Particle') -> Tuple['Particle', 'Particle']:
+def _rep_key(partitioner: 'ParticlePartitioner', pid: int) -> tuple:
     """
-    Return ``(child, parent)`` for a pair of ``kLEScatter`` particles.
-
-    The *parent* is the one whose scalar attributes (id, sem_type, etc.)
-    will survive the merge.  Selection priority:
-
-    1. Larger point cloud is parent.
-    2. On equal size: higher energy sum (``PointFeature.energy`` column) is parent.
-    3. On equal energy: ``a`` is parent (stable, arbitrary).
-
-    Parameters
-    ----------
-    a, b : Particle
-        Two ``kLEScatter`` representative particles to compare.
-
-    Returns
-    -------
-    tuple[Particle, Particle]
-        ``(child, parent)`` — child's cloud is appended to parent's cloud
-        and child's scalar attributes are discarded.
+    Sort key of a group member as its group's representative; the smallest
+    wins: the earliest Geant4 creation time (``creation_time``), then the
+    smallest id.  An ancestor is made before its descendants, so of a
+    lineage the ancestor represents the group -- which is what the
+    genealogy read from the representative later needs: the instance a
+    photon's group joins follows the photon, not its photoelectron.
     """
-    n_a = len(a.point_cloud)
-    n_b = len(b.point_cloud)
-
-    if n_a != n_b:
-        # Larger point cloud becomes the parent
-        return (b, a) if n_a > n_b else (a, b)
-
-    # Tie-break: energy sum
-    col = int(PointFeature.energy)
-
-    def _esum(p: 'Particle') -> float:
-        return float(p.point_cloud[:, col].sum()) if p.point_cloud.shape[1] > col else 0.0
-
-    e_a = _esum(a)
-    e_b = _esum(b)
-
-    # Higher energy → parent; tie → a is parent (stable)
-    if e_a >= e_b:
-        return (b, a)   # a is parent
-    return (a, b)       # b is parent
+    t = getattr(partitioner.particle_lookup[pid], "creation_time", np.nan)
+    return (t if t == t else np.inf, pid)
 
 
 # ---------------------------------------------------------------------------
@@ -118,11 +91,11 @@ class CombineLEScatters(PartitionConditionBase):
     --------
     1. ``get_candidates`` returns all unordered ``kLEScatter`` pairs for the
        initial (particle-level) proximity pass.
-    2. ``get_rep_candidates`` returns directed ``(child, parent)`` pairs
-       among current ``kLEScatter`` representatives, re-evaluated on every
-       convergence pass.  The parent is chosen by the largest-PC /
-       highest-energy rule described in :func:`_le_direction`.
-    3. No ``post_filter`` override — every touching LEScatter pair is merged.
+    2. ``get_rep_candidates`` returns the touching pairs among current
+       ``kLEScatter`` representatives, re-evaluated on every convergence
+       pass.
+    3. ``post_filter`` merges every group of touching LEScatter pieces into
+       one representative chosen for the whole group (:func:`_rep_key`).
     """
 
     @property
@@ -139,6 +112,46 @@ class CombineLEScatters(PartitionConditionBase):
     # ------------------------------------------------------------------
     # PartitionConditionBase interface
     # ------------------------------------------------------------------
+
+    def post_filter(self,
+                    partitioner: 'ParticlePartitioner',
+                    touching_pairs: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+        """
+        Merge each group of touching ``kLEScatter`` pieces into one
+        representative.
+
+        The groups are the connected components of *touching_pairs*, so
+        they do not depend on the pairs' order.  Each group's
+        representative is its member with the smallest :func:`_rep_key`,
+        and every other member is merged into it.
+
+        Returns
+        -------
+        list of tuple[int, int]
+            ``(member_id, representative_id)`` for every member that is not
+            its group's representative.
+        """
+        root: Dict[int, int] = {}
+
+        def find(x):
+            root.setdefault(x, x)
+            while root[x] != x:
+                root[x] = root[root[x]]
+                x = root[x]
+            return x
+
+        for a, b in touching_pairs:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                root[max(ra, rb)] = min(ra, rb)
+        groups: Dict[int, List[int]] = {}
+        for x in root:
+            groups.setdefault(find(x), []).append(x)
+        merges = []
+        for members in groups.values():
+            rep = min(members, key=lambda m: _rep_key(partitioner, m))
+            merges.extend((m, rep) for m in sorted(members) if m != rep)
+        return sorted(merges)
 
     def get_candidates(
             self, partitioner: 'ParticlePartitioner') -> List[Tuple[int, int]]:
@@ -175,15 +188,15 @@ class CombineLEScatters(PartitionConditionBase):
             partitioner: 'ParticlePartitioner',
             rep_lookup: Dict[int, 'Particle']) -> List[Tuple[int, int]]:
         """
-        Return directed ``(child_rep_id, parent_rep_id)`` pairs among the
-        current unique ``kLEScatter`` representatives.
+        Return the touching pairs among the current unique ``kLEScatter``
+        representatives.
 
         Called on every convergence pass so that newly consolidated
         representatives (with grown point clouds) are re-evaluated for
         further merges.
 
-        Direction rule: the representative with the larger point cloud is
-        the parent; ties are broken by energy sum (see :func:`_le_direction`).
+        The pairs carry no direction: :meth:`post_filter` chooses each
+        group's representative.
 
         Parameters
         ----------
@@ -194,26 +207,78 @@ class CombineLEScatters(PartitionConditionBase):
         Returns
         -------
         list of tuple[int, int]
-            ``(child_rep_id, parent_rep_id)`` for all unique pairs.
+            ``(rep_id_a, rep_id_b)`` for all unique pairs.
         """
         # Collect unique kLEScatter representatives from the live partition
         # state.  Using unique_reps() rather than iterating partitioner.particles
         # ensures that already-absorbed particles are never re-inspected:
         # an absorbed particle's rep_lookup entry points to its absorber, which
         # is deduplicated away by unique_reps(), leaving only active reps.
-        seen: Dict[int, 'Particle'] = {
-            rep.id: rep
+        unique_le = [
+            rep
             for rep in self.unique_reps(rep_lookup)
             if rep.sem_type == SemanticType.kLEScatter
-        }
+        ]
 
-        unique_reps = list(seen.values())
+        if len(unique_le) < 2:
+            partitioner.diagnostics.record_candidates(
+                f"{self.name}: Rep Candidate Building", []
+            )
+            return []
+
+        D = partitioner.checker.D
+
+        # Global point-cloud KDTree: concatenate all LE rep clouds into one
+        # array labelled by rep index, then call query_pairs(D) once.  This
+        # finds all touching (rep_i, rep_j) pairs in O(N log N) — strictly
+        # better than O(n_reps²) centroid pre-filter followed by per-pair
+        # cloud checks, regardless of whether point clouds are voxelized.
+        def _xyz(rep):
+            parts = rep._cloud_parts
+            return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+
+        clouds   = [_xyz(r) for r in unique_le]
+        nonempty = [(k, c) for k, c in enumerate(clouds) if len(c) > 0]
+
+        if len(nonempty) < 2:
+            partitioner.diagnostics.record_candidates(
+                f"{self.name}: Rep Candidate Building", []
+            )
+            return []
+
+        rep_tags = np.repeat(
+            [k for k, _ in nonempty],
+            [len(c) for _, c in nonempty],
+        ).astype(np.int32)
+        pts = np.concatenate([c[:, :3] for _, c in nonempty], axis=0).astype(np.float32)
+
+        from scipy.spatial import KDTree
+        pt_pairs = KDTree(pts).query_pairs(r=D, output_type='ndarray')
+
+        # Map point-pairs → rep-pairs, drop same-rep and deduplicate.
+        if len(pt_pairs) == 0:
+            partitioner.diagnostics.record_candidates(
+                f"{self.name}: Rep Candidate Building", []
+            )
+            return []
+
+        ri = rep_tags[pt_pairs[:, 0]]
+        rj = rep_tags[pt_pairs[:, 1]]
+        mask = ri != rj
+        if not mask.any():
+            partitioner.diagnostics.record_candidates(
+                f"{self.name}: Rep Candidate Building", []
+            )
+            return []
+
+        # Canonical (min, max) ordering → unique set of rep-pairs.
+        rep_pairs = np.unique(
+            np.sort(np.stack([ri[mask], rj[mask]], axis=1), axis=1), axis=0
+        )
 
         candidates: List[Tuple[int, int]] = []
-        for i in range(len(unique_reps)):
-            for j in range(i + 1, len(unique_reps)):
-                child, parent = _le_direction(unique_reps[i], unique_reps[j])
-                candidates.append((child.id, parent.id))
+        for i, j in rep_pairs:
+            candidates.append((unique_le[i].id, unique_le[j].id))
 
         partitioner.diagnostics.record_candidates(
             f"{self.name}: Rep Candidate Building", candidates

@@ -12,8 +12,16 @@ dependencies = [
     "numpy",
     "scipy",
     "h5py",
+    # Registers the Blosc/LZ4 HDF5 filters.  Required to read JAXTPC seg/inst
+    # files (written with Blosc, filter 32001) and to write io.compression=lz4.
+    "hdf5plugin",
     "hydra-core>=1.3",
     "omegaconf>=2.3",
+    # The event progress bar in run_pysupera, always built (progress=false
+    # only hides it).
+    "tqdm",
+    # The parallel CPU paths of the preprocessor and proximity checker.
+    "joblib",
 ]
 
 [project.optional-dependencies]
@@ -27,6 +35,18 @@ rapids = [
 numba = [
     "numba",
 ]
+# Required by pysupera.torchdata (training-data pipeline) only.
+torch = [
+    "torch",
+    # Per-process RSS, including DataLoader workers.  pysupera.profiling
+    # falls back to /proc without it, losing the worker figures.
+    "psutil",
+]
+# Weights & Biases logging of the training-data pipeline.  Optional:
+# pysupera.profiling.WandbLogger is a silent no-op when it is absent.
+wandb = [
+    "wandb",
+]
 dev = [
     "pytest",
     "jupyter",
@@ -38,8 +58,10 @@ app = [
 ]
 
 [project.scripts]
-run_pysupera  = "pysupera._run:main"
-pysupera-app  = "pysupera.app:main"
+run_pysupera        = "pysupera._run:main"
+pysupera-app        = "pysupera.app:main"
+pysupera-repack     = "pysupera.io:repack_cli"
+pysupera-hits-subset = "pysupera.hits_subset:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

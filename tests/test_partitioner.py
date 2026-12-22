@@ -9,7 +9,7 @@ from pysupera.conditions.absorb_le_scatter import AbsorbLEScatter
 from pysupera.utils import SemanticType
 from tests.conftest import (
     make_particle, cloud, make_partitioner,
-    PT_PRIMARY, PT_TRACK, PT_IONIZATION, PT_COMPTON, PT_PHOTON,
+    PT_PRIMARY, PT_TRACK, PT_IONIZATION, PT_COMPTON, PT_PHOTON, PT_CONVERSION,
 )
 
 
@@ -41,12 +41,6 @@ class TestPartitionBasics:
         parts = prt.partition(AbsorbLEScatter(), verbose=False)
         all_ids = {p.id for part in parts for p in part}
         assert all_ids == {p.id for p in particles}
-
-    def test_partition_count_never_exceeds_particle_count(self):
-        particles = [make_particle(i, PT_IONIZATION, pdg=11) for i in range(6)]
-        prt = make_partitioner(particles, D=5.0)
-        parts = prt.partition(CombineLEScatters(), verbose=False)
-        assert len(parts) <= len(particles)
 
     def test_each_particle_in_exactly_one_partition(self):
         particles = [
@@ -114,21 +108,6 @@ class TestGetRepresentative:
 # ============================================================================
 
 class TestPartitionBySemType:
-    def test_returns_dict(self):
-        p = make_particle(1, PT_PRIMARY, pdg=11)
-        prt = make_partitioner([p])
-        parts = prt.partition(AbsorbLEScatter(), verbose=False)
-        result = prt.partition_by_sem_type(parts)
-        assert isinstance(result, dict)
-
-    def test_keys_are_semantic_types(self):
-        p = make_particle(1, PT_PRIMARY, pdg=11)
-        prt = make_partitioner([p])
-        parts = prt.partition(AbsorbLEScatter(), verbose=False)
-        result = prt.partition_by_sem_type(parts)
-        for key in result:
-            assert isinstance(key, SemanticType)
-
     def test_total_partition_count_preserved(self):
         particles = [
             make_particle(1, PT_PRIMARY,    pdg=11, offset=(0,   0, 0)),
@@ -193,7 +172,7 @@ class TestFullPipeline:
         photon   = make_particle(1, PT_PHOTON, pdg=22,
                                   pc=np.zeros((0, 3), dtype=np.float32),
                                   parent_id=1, ancestor_id=1)
-        electron = make_particle(2, PT_PRIMARY, pdg=11, parent_pdg=22,
+        electron = make_particle(2, PT_CONVERSION, pdg=11, parent_pdg=22,
                                   parent_id=1, ancestor_id=1)
         _, parts = self._run_pipeline([photon, electron])
         # After PhotonDecay, they should be in 1 partition

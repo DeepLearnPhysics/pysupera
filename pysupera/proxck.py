@@ -114,6 +114,8 @@ class ProximityChecker(ABC):
         # IDs of particles whose point cloud has zero points.  Every
         # check_proximity implementation returns False immediately for these.
         self.empty_ids: set = set()
+        # Controls whether initialize() emits progress messages.
+        self._verbose: bool = True
 
     @abstractmethod
     def initialize(self, particles):
@@ -300,48 +302,94 @@ class ProximityChecker(ABC):
         """
         return [self.check_cloud_proximity(c, parent_cloud) for c in child_clouds]
 
+    def batch_check_multi_cloud_proximity(
+        self,
+        groups: List[Tuple[List[np.ndarray], np.ndarray]],
+    ) -> List[List[bool]]:
+        """
+        Test each ``(child_clouds, parent_cloud)`` group and return results.
+
+        Each entry in *groups* is a tuple ``(child_clouds, parent_cloud)``
+        identical to the arguments of :meth:`batch_check_cloud_proximity`.
+        The default implementation processes groups sequentially.  Multi-
+        threaded subclasses override this to run groups in parallel, which
+        is the primary source of speedup for the partition-level proximity
+        phase: each group's parent KDTree (or hash map) is built and queried
+        independently, so they can be dispatched to different threads.
+
+        Parameters
+        ----------
+        groups : list of (child_clouds, parent_cloud) tuples
+
+        Returns
+        -------
+        list of list of bool
+            Element *i* is the result list for ``groups[i]``.
+        """
+        return [
+            self.batch_check_cloud_proximity(child_clouds, parent_cloud)
+            for child_clouds, parent_cloud in groups
+        ]
+
 
 # ============================================================================
 # CPU Single-Threaded Implementation
 # ============================================================================
 
+class _OnDemand(dict):
+    """A dict that fills a missing key with ``make(key)`` on first access."""
+
+    def __init__(self, make):
+        super().__init__()
+        self._make = make
+
+    def __missing__(self, key):
+        v = self[key] = self._make(key)
+        return v
+
+
 class CPUSingleThreadChecker(ProximityChecker):
     """
     Single-threaded CPU proximity checker using a scipy ``KDTree`` index.
 
-    One ``KDTree`` is built per particle during :meth:`initialize`.  Each
+    A particle's ``KDTree`` (and its float32 cloud, bounding box and
+    centroid) is built the first time it is asked for.  Each
     :meth:`check_proximity` call queries the tree of cloud B against every
     point of cloud A and returns ``True`` if the nearest-neighbour distance
-    is ≤ *D*.
+    is ≤ *D*.  Partition-level proximity -- the default of
+    :meth:`~pysupera.partitioner.ParticlePartitioner.partition_combined` --
+    builds its own trees and asks for none of these, so building them all
+    up front cost a KD-tree per particle for nothing.
 
     Requires ``scipy``.
     """
     
     def __init__(self, distance_threshold: float):
         super().__init__(distance_threshold)
-        self.kdtrees = {}
-        self.clouds = {}
-        self.bboxes = {}
-        self.centroids = {}
+        self._pcs = {}
+        self.clouds = _OnDemand(
+            lambda i: self._pcs[i][:, :3].astype(np.float32))
+        self.kdtrees = _OnDemand(self._make_tree)
+        self.bboxes = _OnDemand(lambda i: self.compute_bbox(self._pcs[i]))
+        self.centroids = _OnDemand(
+            lambda i: (self.compute_centroid(self._pcs[i])
+                       if len(self._pcs[i]) else None))
+
+    def _make_tree(self, pid):
+        from scipy.spatial import KDTree
+        return KDTree(self.clouds[pid])
     
     def initialize(self, particles):
-        """Build KD-trees and precompute bounding boxes"""
-        from scipy.spatial import KDTree
-        
-        print("Initializing CPU single-threaded backend...")
+        """Note each particle's cloud; trees and boxes are made on demand."""
+        if self._verbose:
+            print("Initializing CPU single-threaded backend...")
         for p in particles:
-            cloud_xyz = p.point_cloud[:, :3].astype(np.float32)
-            self.clouds[p.id] = cloud_xyz
-            if len(cloud_xyz) == 0:
+            self._pcs[p.id] = p.point_cloud
+            if len(p.point_cloud) == 0:
                 self.empty_ids.add(p.id)
-                self.bboxes[p.id]    = {'min': None, 'max': None}
-                self.centroids[p.id] = None
-                continue
-            self.kdtrees[p.id]   = KDTree(cloud_xyz)
-            self.bboxes[p.id]    = self.compute_bbox(p.point_cloud)
-            self.centroids[p.id] = self.compute_centroid(p.point_cloud)
 
-        print(f"  Initialized {len(particles)} particles")
+        if self._verbose:
+            print(f"  Initialized {len(particles)} particles")
     
     def check_proximity(self, id1, id2) -> bool:
         """Check if any point in cloud1 is within D of any point in cloud2"""
@@ -394,6 +442,7 @@ class CPUSingleThreadChecker(ProximityChecker):
 
     def cleanup(self):
         """Clear data structures"""
+        self._pcs.clear()
         self.kdtrees.clear()
         self.clouds.clear()
         self.bboxes.clear()
@@ -435,7 +484,8 @@ class CPUMultiThreadChecker(ProximityChecker):
         from scipy.spatial import KDTree
         from joblib import Parallel, delayed
         
-        print(f"Initializing CPU multi-threaded backend (n_jobs={self.n_jobs})...")
+        if self._verbose:
+            print(f"Initializing CPU multi-threaded backend (n_jobs={self.n_jobs})...")
         
         def build_structures(p):
             cloud_xyz = p.point_cloud[:, :3].astype(np.float32)
@@ -465,7 +515,8 @@ class CPUMultiThreadChecker(ProximityChecker):
             self.bboxes[pid]    = bbox
             self.centroids[pid] = centroid
         
-        print(f"  Initialized {len(particles)} particles")
+        if self._verbose:
+            print(f"  Initialized {len(particles)} particles")
     
     def check_proximity(self, id1, id2) -> bool:
         """Check if any point in cloud1 is within D of any point in cloud2"""
@@ -522,6 +573,21 @@ class CPUMultiThreadChecker(ProximityChecker):
             results.append(bool(np.any(dists <= self.D)))
         return results
 
+    def batch_check_multi_cloud_proximity(
+        self,
+        groups: List[Tuple[List[np.ndarray], np.ndarray]],
+    ) -> List[List[bool]]:
+        """Dispatch each (child_clouds, parent_cloud) group to a thread.
+
+        Each thread builds its own parent KDTree independently, giving
+        near-linear scaling with the number of unique parent partitions.
+        """
+        from joblib import Parallel, delayed
+        return Parallel(n_jobs=self.n_jobs, backend='threading')(
+            delayed(self.batch_check_cloud_proximity)(child_clouds, parent_cloud)
+            for child_clouds, parent_cloud in groups
+        )
+
     def cleanup(self):
         """Clear data structures"""
         self.kdtrees.clear()
@@ -548,17 +614,25 @@ class GPUChecker(ProximityChecker):
     for the lifetime of the object.
 
     :meth:`batch_check_proximity` runs a vectorised bounding-box prefilter
-    across all candidate pairs in one GPU pass before falling through to
-    per-pair cuML queries, minimising the number of index lookups performed.
+    across all candidate pairs in one GPU pass.  Stage 2 then uses chunked
+    CuPy brute-force distance computation (not sequential cuML kneighbors
+    calls) to eliminate the per-pair kernel-launch overhead when many pairs
+    survive the bbox filter.
 
     Parameters
     ----------
     distance_threshold : float
         Proximity distance *D*.
+    chunk_size : int, optional
+        Number of rows of cloud_a to process per GPU kernel launch in the
+        Stage-2 exact check.  Larger values increase GPU utilisation but
+        require more working memory (``chunk_size * max_n_b * 12`` bytes).
+        Default 512.
     """
 
-    def __init__(self, distance_threshold: float):
+    def __init__(self, distance_threshold: float, chunk_size: int = 512):
         super().__init__(distance_threshold)
+        self.chunk_size = chunk_size
         self.gpu_clouds: dict = {}    # pid -> cp.ndarray (n, 3) float32
         self.nn_indices: dict = {}    # pid -> fitted NearestNeighbors model
         self.gpu_bb_min: dict = {}    # pid -> cp.ndarray (3,)
@@ -583,7 +657,8 @@ class GPUChecker(ProximityChecker):
         import cupy as cp
         from cuml.neighbors import NearestNeighbors
 
-        print("Initializing GPU backend (RAPIDS cuML)...")
+        if self._verbose:
+            print("Initializing GPU backend (RAPIDS cuML)...")
         for p in particles:
             cloud = cp.asarray(p.point_cloud[:, :3].astype(np.float32))
             self.gpu_clouds[p.id] = cloud
@@ -602,9 +677,10 @@ class GPUChecker(ProximityChecker):
 
         total_pts = sum(len(c) for c in self.gpu_clouds.values())
         mempool = cp.get_default_memory_pool()
-        print(f"  Initialized {len(particles)} particles "
-              f"({total_pts:,} total points)")
-        print(f"  GPU memory: {mempool.used_bytes() / 1024**2:.1f} MB")
+        if self._verbose:
+            print(f"  Initialized {len(particles)} particles "
+                  f"({total_pts:,} total points)")
+            print(f"  GPU memory: {mempool.used_bytes() / 1024**2:.1f} MB")
 
     def check_proximity(self, id1, id2) -> bool:
         """
@@ -648,9 +724,10 @@ class GPUChecker(ProximityChecker):
         """
         Return all pairs from *candidate_pairs* whose clouds are within *D*.
 
-        Stage 1 vectorises all bounding-box comparisons in a single GPU pass
-        so that cuML queries are only issued for pairs whose bounding boxes
-        overlap within *D*.
+        Stage 1 vectorises all bounding-box comparisons in a single GPU pass.
+        Stage 2 uses chunked CuPy brute-force distance computation for the
+        survivors — one fused kernel per chunk rather than one cuML index
+        query per pair, eliminating the per-pair kernel-launch overhead.
 
         Parameters
         ----------
@@ -682,15 +759,24 @@ class GPUChecker(ProximityChecker):
         survivors = [pair for pair, ok in zip(candidate_pairs, bbox_pass) if ok]
 
         n_rejected = len(candidate_pairs) - len(survivors)
-        if n_rejected:
+        if n_rejected and self._verbose:
             print(f"  GPUChecker Stage 1: bbox prefilter removed "
                   f"{n_rejected}/{len(candidate_pairs)} pairs")
 
-        # Stage 2: cuML kneighbors query for survivors
+        # Stage 2: chunked CuPy brute-force for survivors
+        # Avoids per-pair cuML kernel-launch overhead by using matrix ops.
         merge_pairs = []
         for id1, id2 in survivors:
-            distances, _ = self.nn_indices[id2].kneighbors(self.gpu_clouds[id1])
-            if float(cp.min(distances)) <= self.D:
+            a = self.gpu_clouds[id1]   # (n_a, 3) — already GPU-resident
+            b = self.gpu_clouds[id2]   # (n_b, 3) — already GPU-resident
+            touching = False
+            for start in range(0, len(a), self.chunk_size):
+                chunk = a[start : start + self.chunk_size]         # (c, 3)
+                diff  = chunk[:, cp.newaxis, :] - b[cp.newaxis, :, :]  # (c, n_b, 3)
+                if float(cp.min(cp.sum(diff * diff, axis=2))) <= self.D_squared:
+                    touching = True
+                    break
+            if touching:
                 merge_pairs.append((id1, id2))
 
         return merge_pairs
@@ -867,7 +953,8 @@ class CellHashCPUSingleThreadChecker(_CellHashMixin, ProximityChecker):
 
     def initialize(self, particles) -> None:
         """Build voxel hash maps for every particle cloud."""
-        print("Initializing CellHash CPU single-threaded backend...")
+        if self._verbose:
+            print("Initializing CellHash CPU single-threaded backend...")
         for p in particles:
             cloud = p.point_cloud[:, :3].astype(np.float32)
             self.clouds[p.id] = cloud
@@ -880,7 +967,8 @@ class CellHashCPUSingleThreadChecker(_CellHashMixin, ProximityChecker):
             self.hashmaps[p.id]  = self._build_hashmap(cloud, self._inv_D)
             self.bboxes[p.id]    = self.compute_bbox(p.point_cloud)
             self.centroids[p.id] = self.compute_centroid(p.point_cloud)
-        print(f"  Initialized {len(particles)} particles")
+        if self._verbose:
+            print(f"  Initialized {len(particles)} particles")
 
     def check_proximity(self, id1, id2) -> bool:
         """
@@ -957,8 +1045,9 @@ class CellHashCPUMultiThreadChecker(_CellHashMixin, ProximityChecker):
         """Build voxel hash maps in parallel."""
         from joblib import Parallel, delayed
 
-        print(f"Initializing CellHash CPU multi-threaded backend "
-              f"(n_jobs={self.n_jobs})...")
+        if self._verbose:
+            print(f"Initializing CellHash CPU multi-threaded backend "
+                  f"(n_jobs={self.n_jobs})...")
 
         def _build(p):
             cloud = p.point_cloud[:, :3].astype(np.float32)
@@ -984,7 +1073,8 @@ class CellHashCPUMultiThreadChecker(_CellHashMixin, ProximityChecker):
                 self.hashmaps[pid] = hmap
             self.bboxes[pid]    = bbox
             self.centroids[pid] = centroid
-        print(f"  Initialized {len(particles)} particles")
+        if self._verbose:
+            print(f"  Initialized {len(particles)} particles")
 
     def check_proximity(self, id1, id2) -> bool:
         """
@@ -1042,6 +1132,42 @@ class CellHashCPUMultiThreadChecker(_CellHashMixin, ProximityChecker):
         hmap = self._build_hashmap(b, self._inv_D)
         return self._query(a, b, hmap, self.D)
 
+    def batch_check_cloud_proximity(
+        self,
+        child_clouds: List[np.ndarray],
+        parent_cloud: np.ndarray,
+    ) -> List[bool]:
+        """Build the parent hash map once and query all children against it."""
+        if len(parent_cloud) == 0:
+            return [False] * len(child_clouds)
+        b = parent_cloud[:, :3].astype(np.float32)
+        min_b, max_b = b.min(axis=0), b.max(axis=0)
+        parent_hmap = self._build_hashmap(b, self._inv_D)
+        results: List[bool] = []
+        for child_cloud in child_clouds:
+            if len(child_cloud) == 0:
+                results.append(False)
+                continue
+            a = child_cloud[:, :3].astype(np.float32)
+            min_a, max_a = a.min(axis=0), a.max(axis=0)
+            delta = np.maximum(0.0, np.maximum(min_a - max_b, min_b - max_a))
+            if float(np.dot(delta, delta)) > self.D_squared:
+                results.append(False)
+                continue
+            results.append(self._query(a, b, parent_hmap, self.D))
+        return results
+
+    def batch_check_multi_cloud_proximity(
+        self,
+        groups: List[Tuple[List[np.ndarray], np.ndarray]],
+    ) -> List[List[bool]]:
+        """Dispatch each (child_clouds, parent_cloud) group to a thread."""
+        from joblib import Parallel, delayed
+        return Parallel(n_jobs=self.n_jobs, backend='threading')(
+            delayed(self.batch_check_cloud_proximity)(child_clouds, parent_cloud)
+            for child_clouds, parent_cloud in groups
+        )
+
 
 class CellHashGPUChecker(_CellHashMixin, ProximityChecker):
     """
@@ -1073,7 +1199,8 @@ class CellHashGPUChecker(_CellHashMixin, ProximityChecker):
         """Transfer point clouds to the GPU and build CPU hash maps."""
         import cupy as cp
 
-        print("Initializing CellHash GPU backend...")
+        if self._verbose:
+            print("Initializing CellHash GPU backend...")
         for p in particles:
             cloud = p.point_cloud[:, :3].astype(np.float32)
             self.gpu_clouds[p.id] = cp.asarray(cloud)
@@ -1088,8 +1215,9 @@ class CellHashGPUChecker(_CellHashMixin, ProximityChecker):
             self.centroids[p.id]  = self.compute_centroid(p.point_cloud)
 
         mempool = cp.get_default_memory_pool()
-        print(f"  Initialized {len(particles)} particles")
-        print(f"  GPU memory: {mempool.used_bytes() / 1024**2:.1f} MB")
+        if self._verbose:
+            print(f"  Initialized {len(particles)} particles")
+            print(f"  GPU memory: {mempool.used_bytes() / 1024**2:.1f} MB")
 
     def check_proximity(self, id1, id2) -> bool:
         """
@@ -1275,7 +1403,8 @@ class BulkGPUChecker(ProximityChecker):
         """
         import cupy as cp
 
-        print("Initializing BulkGPU backend...")
+        if self._verbose:
+            print("Initializing BulkGPU backend...")
         for p in particles:
             cloud = cp.asarray(p.point_cloud[:, :3].astype(np.float32))
             self.gpu_clouds[p.id] = cloud
@@ -1289,9 +1418,10 @@ class BulkGPUChecker(ProximityChecker):
 
         total_pts = sum(len(c) for c in self.gpu_clouds.values())
         mempool = cp.get_default_memory_pool()
-        print(f"  Initialized {len(particles)} particles "
-              f"({total_pts:,} total points)")
-        print(f"  GPU memory: {mempool.used_bytes() / 1024**2:.1f} MB")
+        if self._verbose:
+            print(f"  Initialized {len(particles)} particles "
+                  f"({total_pts:,} total points)")
+            print(f"  GPU memory: {mempool.used_bytes() / 1024**2:.1f} MB")
 
     def check_proximity(self, id1, id2) -> bool:
         """
@@ -1374,7 +1504,7 @@ class BulkGPUChecker(ProximityChecker):
         survivors = [pair for pair, ok in zip(candidate_pairs, bbox_pass) if ok]
 
         n_rejected = len(candidate_pairs) - len(survivors)
-        if n_rejected:
+        if n_rejected and self._verbose:
             print(f"  BulkGPU Stage 1: bbox prefilter removed "
                   f"{n_rejected}/{len(candidate_pairs)} pairs")
 
@@ -1687,7 +1817,8 @@ class NumbaKernelChecker(ProximityChecker):
         """
         import cupy as cp
 
-        print("Initializing NumbaKernel backend...")
+        if self._verbose:
+            print("Initializing NumbaKernel backend...")
         total_pts = sum(len(p.point_cloud) for p in particles)
         flat_cpu  = np.empty((total_pts, 3), dtype=np.float32)
 
@@ -1713,9 +1844,10 @@ class NumbaKernelChecker(ProximityChecker):
             self._gpu_bb_max[p.id] = cp.max(cloud, axis=0)
 
         mempool = cp.get_default_memory_pool()
-        print(f"  Initialized {len(particles)} particles "
-              f"({total_pts:,} total points)")
-        print(f"  GPU memory: {mempool.used_bytes() / 1024**2:.1f} MB")
+        if self._verbose:
+            print(f"  Initialized {len(particles)} particles "
+                  f"({total_pts:,} total points)")
+            print(f"  GPU memory: {mempool.used_bytes() / 1024**2:.1f} MB")
 
     def check_proximity(self, id1, id2) -> bool:
         """Return ``True`` if any point of cloud *id1* lies within *D* of *id2*."""

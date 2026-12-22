@@ -1,8 +1,37 @@
 # Input / output paths.
 # Use ??? to mark a value as required (Hydra will raise if not provided).
-input_path: ???    # e.g. /data/events.h5
+input_path: ???    # e.g. /data/events.h5, or a list [a.h5,b.h5]: one output for all
 output_path: ???   # e.g. /data/events_merged.h5
 
-# HDF5 compression filter.  "lz4" requires hdf5plugin; falls back to gzip.
-compression: gzip
-compression_opts: null
+# What the output holds: points (points/flat, hit_labels and the tables) or label
+# (one group per event: particles, interactions, labels per group; no points).
+layout: points
+
+# HDF5 compression filter (layout: label ignores it and writes Blosc-zstd).
+#   lzf        — built into h5py; always available; fast decompression, good ratio.
+#   lz4        — faster than lzf; requires `pip install hdf5plugin`.
+#   blosc_lz4  — parallel decompression via Blosc+LZ4; requires hdf5plugin.
+#   gzip       — standard DEFLATE; best ratio, slowest reads. Avoid for large files.
+#   ~          — no compression; fastest reads, largest files.
+# compression_opts: only relevant for gzip (1=fast … 9=best).
+compression: lz4
+compression_opts: ~
+
+# How points/flat -- the bulk of the file -- is stored.  compression above
+# covers everything else.
+points:
+  # columns: chunks one column wide (16384 rows x 1), so each chunk holds a
+  # single quantity and compresses like it.  rows: chunks of whole rows.
+  # Measured on a pixel-hit file: 78.7 MB as rows, 45.6 MB as columns; a
+  # slice spanning all six columns then reads about 1.5x slower (six chunks
+  # instead of one), a single column 3x faster.
+  chunks: columns
+  # Bitshuffle + LZ4 instead of plain LZ4.  It groups the bits of every value
+  # before compressing, which pays off on continuous columns (wire deposits:
+  # 1.1 -> 0.8 MB) and on a rounded energy column (below); it costs a little
+  # on the gridded x, y, z of hits.
+  bitshuffle: true
+  # Round the energy column (column 4) to this many float32 mantissa bits:
+  # a relative error of at most 2^-(bits+1) at any magnitude.  null keeps it
+  # exact, which every reader does by default.
+  energy_mantissa_bits: ~
