@@ -17,6 +17,11 @@ dependencies = [
     "hdf5plugin",
     "hydra-core>=1.3",
     "omegaconf>=2.3",
+    # The event progress bar in run_pysupera, always built (progress=false
+    # only hides it).
+    "tqdm",
+    # The parallel CPU paths of the preprocessor and proximity checker.
+    "joblib",
 ]
 
 [project.optional-dependencies]
