@@ -188,6 +188,21 @@ class HitsFile:
             out.append((rows, g))
         return out
 
+    def deposit_fields(self, key):
+        """
+        Per volume, ``{'charge', 'in_window'}`` of its step rows, aligned
+        with :meth:`volumes`: the charge after recombination (electrons,
+        before drift) and the readout-window bits (bit p: the charge reaches
+        plane p inside the window).
+        """
+        e = self._pre[key]
+        out = []
+        for v in range(int(e.attrs['n_volumes'])):
+            g = e[f'volume_{v}']
+            out.append({'charge': g['charge'][()].astype(np.float32),
+                        'in_window': g['in_window'][()].astype(np.uint8)})
+        return out
+
     def _materialise(self, key):
         import h5py
         if self._now == key:

@@ -50,9 +50,9 @@ Layout
                                            readout geometry)
     inter/offsets    (n_events+1,) int64   interaction rows per event
     inter/<col>      (K,)                  see _INTER
-    inter/vertex_nominal (K, 3) float32,   4.3: the vertex x, y, z, time in
-    inter/vertex_volume, vertex_status     the nominal drift frame, as for
-                     (K,) int8             first_pos_nominal
+    inter/vertex_nominal (K, 3) float32,   4.3: the vertex x, y, z (from its
+    inter/vertex_volume, vertex_status     x, y, z, time) in the nominal drift
+                     (K,) int8             frame, as for first_pos_nominal
 
 Index conventions
 -----------------
@@ -95,11 +95,14 @@ and non-LE points.
 
 Kinematics: ``mass``, ``start_*`` (creation) and ``end_*`` (destruction) are
 the row's own Geant4 particle's; a split piece of a track carries its track's.
-``first_*`` / ``last_*`` are on instance rows only: the start of the first and
-the end of the last step the instance collected (counted steps only -- the
+``first_*`` / ``last_*`` are on group rows (4.2): an instance row holds its
+instance's, any other fragment row its fragment's -- the start of the first
+and the end of the last step the group collected (counted steps only -- the
 file attribute ``kinematics_steps`` says which: ``visible``, seen by the
 readout, or ``all`` -- of Geant4 particles with a non-LE member in it).  A
-shower has no ``last_*``.  NaN where unknown; see pysupera.kinematics.
+shower has no ``last_*``; a Michel or delta group's ``last_*`` is its
+electron's (or a knock-on's), never its photons' products' (4.3).  NaN where
+unknown; see pysupera.kinematics.
 
 ``interaction_id`` is a row index into this event's slice of the interactions
 table, so the vertex a particle came from is one lookup away.  Interactions no
@@ -108,10 +111,15 @@ the original vertex row survives as ``vertex_id``.
 
 Nominal frame (4.3): ``*_nominal`` is where the readout puts a point,
 assuming the interaction at Geant4 ``t = 0``: ``x - drift_direction *
-drift_velocity * t``, ``y`` and ``z`` unchanged (:mod:`pysupera.nominal`), the
-frame of the JAXTPC hits.  The physical ``first_pos`` / ``last_pos`` and
-vertex ``x, y, z`` are unchanged.  A 4.2 file has none of these columns, and
-the reader leaves them out.
+drift_velocity * t + drift_direction * x_offset``, ``y`` and ``z`` unchanged
+(:mod:`pysupera.nominal`), the frame of the JAXTPC hits.  ``x_offset`` is
+where the image centres a deposit's charge relative to that, measured from
+the hits on the first event with enough groups (0.46 mm toward the anode on
+the f3_10k campaign); the root attribute ``nominal_geometry`` records, per
+input, the geometry and the measurement.  Status 3 (no readout geometry)
+until it is measured.  The physical ``first_pos`` / ``last_pos`` and vertex
+``x, y, z`` are unchanged.  A 4.2 file has none of these columns, and the
+reader leaves them out.
 """
 
 from __future__ import annotations
@@ -126,7 +134,9 @@ _LE_CODE = _ST.kLEScatter.value
 
 #: 4.2.0: a particle id is its row within the event (4.1 and earlier: its
 #: index in the partitioner's full list, so not a row).
-#: 4.3.0: nominal-frame endpoints and vertices (pysupera.nominal).
+#: 4.3.0: nominal-frame endpoints and vertices (pysupera.nominal); a JAXTPC
+#: format 3 step counts only if its own charge reached the window; a Michel
+#: or delta group's last point is its electron's (pysupera.kinematics).
 FORMAT_VERSION_V3 = "4.3.0"
 
 #: points/flat's columns when nothing else is given: a deposit, as the plain

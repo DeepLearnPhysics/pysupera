@@ -10,12 +10,20 @@ record (:func:`~pysupera.readers.format_edepsim_h5.particle_kinematics`).
 an instance, or a fragment, as drawn -- so they are made from the energy
 deposits the group actually collected, after the groups exist.  They are
 written for instances, and for the fragments that head no instance (4.2);
-an instance's head fragment is the whole instance unless the instance holds
-other non-LE fragments.  Below, "instance" stands for either:
+an instance's head fragment shares the instance's row, and is the whole
+instance unless the instance holds other non-LE fragments.  Below,
+"instance" stands for either:
 
 * Each Geant4 step goes to the pysupera particle that holds its deposit
   (:func:`step_particles`), so a step follows its deposit through
   defragmentation, absorption and shower merging, as the points do.
+* Only *counted* steps are used: with JAXTPC, those the readout saw -- the
+  step's group left hits and, in format 3, the step's own charge reached a
+  readout plane inside the readout window (``step_deposit/in_window``), so a
+  step whose charge arrived after the window closed is not a first or last
+  point although its group is in the image
+  (:meth:`~pysupera.readers.format_jaxtpc.JaxtpcHDF5Reader._visible_steps`);
+  with plain EDepSim, all of them.
 * Of an instance's counted steps, only those of a Geant4 particle with at
   least one non-LE member in it are used -- a photon's conversion pair
   counting as non-LE, being the shower's start.  A low-energy blob absorbed
@@ -25,6 +33,16 @@ other non-LE fragments.  Below, "instance" stands for either:
   non-LE members left no counted step, uses all of its steps.
 * ``first`` is the start of the earliest of those steps, ``last`` the end of
   the latest (:func:`~pysupera.readers.format_edepsim_h5.step_ends`).
+* A ``kMichel`` or ``kDelta`` group ends where its electron's picture ends:
+  ``last`` is the latest step, among those of its head fragment (the
+  touching cluster the electron starts), of the electron itself or of a
+  charged descendant reached without passing through a photon -- a knock-on
+  electron attached to it.  A photon's products are left out even when they
+  touch: a bremsstrahlung or annihilation photon's Compton electron that
+  lands next to the track deposits a fraction of a nanosecond later, which
+  no image resolves, at its own tip, up to 60 mm from where the electron
+  stops (measured on 10 of 19 Michels).  If the electron left no counted
+  step there, ``last_*`` is NaN.
 * A ``kShower`` instance has no well-defined last point: ``last_*`` is NaN.
   When a photon heads it and the first counted step is its pair's,
   ``first_mom`` is the summed creation momentum of the pair -- the
@@ -51,6 +69,8 @@ INSTANCE_KINEMATICS_FIELDS = ("first_pos", "first_mom", "last_pos", "last_mom")
 _LE = SemanticType.kLEScatter
 _SHOWER = SemanticType.kShower.value
 _CONV = InteractionType.kConversion.value
+#: Groups whose last point is their electron's (see the module docstring).
+_ELECTRON_END = (SemanticType.kMichel.value, SemanticType.kDelta.value)
 
 
 def set_creation_times(particles, kinematics):
@@ -112,7 +132,7 @@ def step_particles(n_steps, particles, group=None, group_owner=None):
 
 
 def instance_kinematics(inst_groups, particles, steps, step_owner, step_pid,
-                        track_kin, counted=None):
+                        track_kin, counted=None, head_members=None):
     """
     ``first_*`` / ``last_*`` of every instance in *inst_groups* -- or of
     every fragment, given fragment groups: the rules are the same.
@@ -135,6 +155,10 @@ def instance_kinematics(inst_groups, particles, steps, step_owner, step_pid,
     counted : ndarray of bool or None
         Which steps may be used (JAXTPC: the ones the readout saw).  None
         counts all.
+    head_members : dict or None
+        ``{rep id: member ids}`` of each instance's head fragment, which a
+        ``kMichel`` / ``kDelta`` last point is taken from.  None: the group's
+        own members (right for fragments, which are their own head).
 
     Returns
     -------
@@ -226,7 +250,64 @@ def instance_kinematics(inst_groups, particles, steps, step_owner, step_pid,
         # product, and the photon's momentum would not belong to it.
         if rows and int(own[first[k]]) in rows:
             o["first_mom"] = start_mom[rows].sum(axis=0)
+
+    # Michel / delta: the electron's own end, not its photons' (docstring).
+    for g in inst_groups:
+        if int(g.sem_type) not in _ELECTRON_END:
+            continue
+        rid = int(g.rep_id)
+        o = out[rid]
+        o["last_pos"], o["last_mom"] = nan4(), nan4()
+        rep = by_id.get(rid)
+        row = row_of_g4.get(int(getattr(rep, "geant4_id", rid))) if rep is not None else None
+        if row is None or "parent_row" not in track_kin:
+            continue
+        members = head_members.get(rid, g.member_ids) if head_members else g.member_ids
+        line = _charged_line(row, track_kin["parent_row"], track_kin["pdg"])
+        s = np.flatnonzero(sel & np.isin(pid, np.fromiter((int(m) for m in members), np.int64)))
+        s = s[line[own[s]]]
+        if not len(s):
+            continue
+        # The latest by time.  Step times are float32, which cannot tell
+        # apart steps 0.06 ns apart at 10^6 ns (in 704 of 2,217 tracks of one
+        # event the latest time is shared), so ties go to the electron's own
+        # step -- a knock-on's tied step is not known to be later -- and then
+        # to the later record, which within a track is the later step (no
+        # consecutive pair of 185,187 goes back in time).
+        mine = own[s] == row
+        k = s[np.lexsort((s, mine, np.asarray(steps["t"], dtype=np.float64)[s]))[-1]]
+        lp, lm = step_ends(steps, np.array([k]), mass_of_row[own[[k]]], 1.0)
+        o["last_pos"], o["last_mom"] = lp[0], lm[0]
     return out
+
+
+def _charged_line(row, parent_row, pdg):
+    """
+    Per particle-table row, whether it is *row* or descends from it with no
+    photon on the way (itself included): the electron and its knock-ons, not
+    what its bremsstrahlung or annihilation photons produced.
+    """
+    parent = np.asarray(parent_row, dtype=np.int64)
+    photon = np.asarray(pdg) == 22
+    n = len(parent)
+    ok = np.zeros(n, dtype=bool)
+    cur = np.arange(n)
+    alive = ~photon
+    ok[row] = True
+    alive[row] = False
+    # Walk every row up its genealogy at once; a row is settled when the walk
+    # reaches *row* (in the line), a photon or a root (not).
+    for _ in range(n):
+        if not alive.any():
+            break
+        nxt = parent[cur]
+        stop = alive & (nxt == cur)                 # a root: own parent
+        alive &= ~stop
+        cur = np.where(alive, nxt, cur)
+        hit = alive & (cur == row)
+        ok |= hit
+        alive &= ~hit & ~photon[cur]
+    return ok
 
 
 def _pair_members(rep, member_ids, by_id):

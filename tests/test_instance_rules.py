@@ -463,6 +463,71 @@ class TestInstanceKinematics:
                            group_owner=np.array([1, 0])), [0, -1, 1])
 
 
+class TestMichelEndsWithItsElectron:
+    """
+    A Michel (or delta) group's last point is its electron's -- its own steps
+    and its knock-ons', in its head fragment -- never what its photons made.
+
+    Particle-table rows: 0 the Michel e+, 1 its bremsstrahlung photon, 2 that
+    photon's Compton electron (touching: in the head fragment), 3 a knock-on
+    of the e+, 4 another Compton electron of the photon, detached (its own
+    fragment).
+    """
+
+    def kin(self, knock_t=2.5, steps_counted=None):
+        e = make_particle(0, PT_DECAY, pdg=-11, n_pts=5)
+        gam = make_particle(1, PT_PHOTON, pdg=22, parent_id=0, pc=EMPTY)
+        compton = make_particle(2, PT_COMPTON, pdg=11, parent_id=1, n_pts=2)
+        knock = make_particle(3, PT_DELTA, pdg=11, parent_id=0, n_pts=2)
+        far = make_particle(4, PT_COMPTON, pdg=11, parent_id=1, n_pts=3)
+        parts = [e, gam, compton, knock, far]
+        for p, g4 in zip(parts, (1, 2, 3, 4, 5)):
+            p.geant4_id = g4
+        e.sem_type = ST.kMichel
+        gam.sem_type = compton.sem_type = knock.sem_type = ST.kLEScatter
+        far.sem_type = ST.kMichel          # non-LE: the old rule would use it
+        kin = dict(geant4_trackid=np.array([1, 2, 3, 4, 5]),
+                   mass=np.array([0.511, 0, 0.511, 0.511, 0.511]),
+                   start_mom=np.zeros((5, 4)),
+                   parent_row=np.array([0, 0, 1, 0, 1]),
+                   pdg=np.array([-11, 22, 11, 11, 11]))
+        # e+ at z 1..3 (t 1..3); knock-on at z 2.5; touching Compton at z 3.2
+        # (t 4); detached one at z 50 (t 5)
+        steps = steps_along_z([1, 2, 3, 2.5, 3.2, 50],
+                              [1, 2, 3, knock_t, 4, 5], [30, 20, 10, 1, 1, 1])
+        owner = np.array([0, 0, 0, 3, 2, 4])
+        pid = np.array([0, 0, 0, 3, 2, 4])
+        g = Group(0, [0, 1, 2, 3, 4], ST.kMichel.value)
+        return instance_kinematics([g], parts, steps, owner, pid, kin,
+                                   counted=steps_counted,
+                                   head_members={0: [0, 1, 2, 3]})[0]
+
+    def test_a_touching_photon_product_is_not_the_last_point(self):
+        out = self.kin()
+        assert out["last_pos"][2] == pytest.approx(3.5)      # the e+'s end
+        assert out["last_mom"][2] == pytest.approx(10)
+        assert out["first_pos"][2] == pytest.approx(0.5)     # first unchanged
+
+    def test_a_later_knock_on_is(self):
+        out = self.kin(knock_t=3.5)
+        assert out["last_pos"][2] == pytest.approx(3.0)      # 2.5 + dx/2
+
+    def test_a_tie_goes_to_the_electron(self):
+        out = self.kin(knock_t=3.0)                        # float32-equal times
+        assert out["last_pos"][2] == pytest.approx(3.5)
+
+    def test_no_counted_electron_step_leaves_no_last_point(self):
+        out = self.kin(steps_counted=np.array([False, False, False, False, True, True]))
+        assert np.isnan(out["last_pos"]).all() and np.isnan(out["last_mom"]).all()
+
+    def test_the_line_stops_at_a_photon(self):
+        from pysupera.kinematics import _charged_line
+        np.testing.assert_array_equal(
+            _charged_line(0, np.array([0, 0, 1, 0, 1, 3]),
+                          np.array([-11, 22, 11, 11, 11, 11])),
+            [True, False, False, True, False, True])         # row 5: a knock-on's knock-on
+
+
 def test_a_converting_photon_ends_with_its_momentum_before_converting():
     from pysupera.readers.format_edepsim_h5 import particle_kinematics
     f4 = [(c, "f4") for c in ("x", "y", "z", "t", "px", "py", "pz", "ke",

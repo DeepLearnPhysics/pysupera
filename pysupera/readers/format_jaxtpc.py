@@ -672,6 +672,9 @@ class JaxtpcHDF5Reader(EventReaderBase):
         # it cannot serve (space charge, a stated geometry that disagrees
         # with the file) stops before its first event.
         self._drift_geom = self._read_drift_geometry()
+        #: the drift-offset measurement, made on the first event with enough
+        #: groups (pysupera.nominal.measure_drift_offset); None until then
+        self._drift_offset = None
         if point_source == 'hits':
             self._check_same_batch()
 
@@ -816,9 +819,12 @@ class JaxtpcHDF5Reader(EventReaderBase):
         _ids, _par, _root, _g4 = _to_index_space(parts, _get_ancestor_id(parts))
 
         #: per-particle kinematics of the event just read, in *parts* order
-        #: (see particle_kinematics), plus ``geant4_trackid`` to join on
+        #: (see particle_kinematics), plus ``geant4_trackid`` to join on and
+        #: ``parent_row`` / ``pdg``, the genealogy a Michel or delta last point
+        #: is cut along (pysupera.kinematics)
         self.last_kinematics = dict(particle_kinematics(parts),
-                                    geant4_trackid=_g4)
+                                    geant4_trackid=_g4,
+                                    parent_row=_par, pdg=np.asarray(parts["pdg"]))
 
         # ── Deposit provenance for this event ────────────────────────────
         # deposit_to_group is per volume; concatenate it onto the same
@@ -1160,6 +1166,12 @@ class JaxtpcHDF5Reader(EventReaderBase):
         left an entry on some readout plane of its volume -- the same test
         the deposit-mode visibility pass applies.  Steps outside every
         volume were never simulated by JAXTPC and count as unseen.
+
+        Format 3 also says it per step: a step counts only if its own charge
+        reached a readout plane inside the readout window
+        (``step_deposit/in_window``).  A group can leave hits while one of
+        its steps -- the earliest, say -- arrived after the window closed;
+        that step is not in the image, so it is not a first or last step.
         """
         import h5py
         seen = np.zeros(len(steps), dtype=bool)
@@ -1171,6 +1183,12 @@ class JaxtpcHDF5Reader(EventReaderBase):
                 continue
             g = vg[key][:len(idx)]
             seen[idx[np.isin(g, np.unique(np.concatenate(active)))]] = True
+        if self._format3:
+            in_window = np.zeros(len(steps), dtype=bool)
+            for (rows, _g), dep in zip(self._inst_file.volumes(event_key),
+                                       self._inst_file.deposit_fields(event_key)):
+                in_window[rows] = dep['in_window'] != 0
+            seen &= in_window
         return seen
 
     def _step_owner(self, steps, parts):
@@ -1492,6 +1510,7 @@ class JaxtpcHDF5Reader(EventReaderBase):
         csr_off = 0
         self._on_sensor = {}
         volumes = []
+        offset_input = []      # for the drift offset, until it is measured
         for v, seg_vol in enumerate(seg_volumes):
             vol_key = f'volume_{v}'
             if vol_key not in ev:
@@ -1533,6 +1552,19 @@ class JaxtpcHDF5Reader(EventReaderBase):
                 if want_de:
                     entry['group_de'] = de
             volumes.append(entry)
+            if self._offset_wanted() and 'in_window' in seg_vol:
+                hx, hy, hz = self._pixel_geoms[v].to_xyz(
+                    hits['py'], hits['pz'], hits['tick'])
+                offset_input.append({
+                    'volume': v,
+                    'hit_xyz': np.stack([hx, hy, hz], 1),
+                    'hit_charge': hits['charge'],
+                    'hit_group': hits['group'],
+                    'dep_xyz': seg_vol['positions_mm'],
+                    'dep_t_ns': np.asarray(seg_vol['t0_us'], np.float64) * 1e3,
+                    'dep_charge': seg_vol['charge'],
+                    'dep_in_window': seg_vol['in_window'] != 0,
+                    'dep_group': seg_vol['group']})
 
             n_act = int(seg_vol.get('n_actual', 0) or 0)
             if n_steps and n_act:
@@ -1543,6 +1575,9 @@ class JaxtpcHDF5Reader(EventReaderBase):
                 trunc_before += b
                 trunc_after += a
                 trunc_total += tot
+
+        if offset_input:
+            self._measure_drift_offset(event_key, offset_input)
 
         # dt is needed only to express the time column and to convert t0 into
         # ticks; the calibration recovered it alongside the geometry.
@@ -1631,13 +1666,19 @@ class JaxtpcHDF5Reader(EventReaderBase):
         if self._format3:
             steps = self._edepsim_file.step_columns(self._inst_file.event_of[event_key])
             out = []
-            for rows, _g in self._inst_file.volumes(event_key):
+            for (rows, g), dep in zip(self._inst_file.volumes(event_key),
+                                      self._inst_file.deposit_fields(event_key)):
                 st = steps[rows]
                 out.append({
                     'positions_mm': np.stack([st['x'], st['y'], st['z']], 1),
                     'de': st['de'].astype(np.float32),
                     'dx': st['dx'].astype(np.float32),
                     't0_us': st['t'] / np.float32(1000.0),
+                    # step_deposit's own columns, for the drift-offset
+                    # measurement (pysupera.nominal.measure_drift_offset)
+                    'charge': dep['charge'],
+                    'in_window': dep['in_window'],
+                    'group': g,
                     'n_actual': len(rows)} if len(rows) else {'n_actual': 0})
             return out
 
@@ -1854,10 +1895,12 @@ class JaxtpcHDF5Reader(EventReaderBase):
         """
         from ..nominal import drift_geometry_from_config
         cfg = self._inst_file.get('config')
-        if cfg is None or 'volume_ranges' not in cfg:
+        if not self._format3 or cfg is None or 'volume_ranges' not in cfg:
+            # Only format 3 states the whole geometry (and has the per-step
+            # charge and window bits the drift offset is measured from).
             import warnings
             warnings.warn(
-                f"{self._inst_path} states no volume_ranges in /config: the "
+                f"{self._inst_path} is not a format 3 JAXTPC file: the "
                 f"nominal-frame endpoints are left NaN (status 3)",
                 RuntimeWarning, stacklevel=2)
             return None
@@ -1868,10 +1911,47 @@ class JaxtpcHDF5Reader(EventReaderBase):
             pixel_drift_direction=self._pixel_drift_direction,
             drift_velocity_mm_us=self._drift_velocity_mm_us)
 
+    def _offset_wanted(self):
+        """Whether this event's hits should be used to measure the drift offset."""
+        return (self._drift_geom is not None and self._format3
+                and self._drift_offset is None)
+
+    def _measure_drift_offset(self, event_key, offset_input):
+        """
+        Measure the drift offset on this event's groups
+        (:func:`pysupera.nominal.measure_drift_offset`) and fold it into the
+        drift geometry.  An event with too few usable groups leaves it
+        unmeasured, for the next event to try.
+        """
+        import dataclasses
+        from ..nominal import measure_drift_offset
+        m = measure_drift_offset(offset_input, self._drift_geom)
+        if m is None:
+            return
+        m['event'] = event_key
+        self._drift_offset = m
+        self._drift_geom = dataclasses.replace(self._drift_geom,
+                                               x_offset_mm=m['x_offset_mm'])
+
     @property
     def drift_geometry(self):
-        """The :class:`~pysupera.nominal.DriftGeometry` of this input, or None."""
+        """
+        The :class:`~pysupera.nominal.DriftGeometry` of this input, or None.
+
+        For a pixel input it is None until the drift offset has been measured
+        (on the first event with enough groups), so no nominal point is ever
+        written without it: those rows get status 3, not a point half a tick
+        off its hits.
+        """
+        if (self._drift_geom is not None and self._point_source == 'hits'
+                and self._drift_offset is None):
+            return None
         return self._drift_geom
+
+    @property
+    def drift_offset(self):
+        """The drift-offset measurement (dict), or None before it is made."""
+        return self._drift_offset
 
     @property
     def pixel_geometry(self) -> list | None:

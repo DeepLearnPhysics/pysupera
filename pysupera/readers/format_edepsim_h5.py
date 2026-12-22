@@ -961,9 +961,12 @@ class EDepSimHDF5Reader(EventReaderBase):
         _ids, _par, _root, _g4 = _to_index_space(parts, _get_ancestor_id(parts))
 
         #: per-particle kinematics of the event just read, in *parts* order
-        #: (see particle_kinematics), plus ``geant4_trackid`` to join on
+        #: (see particle_kinematics), plus ``geant4_trackid`` to join on and
+        #: ``parent_row`` / ``pdg``, the genealogy a Michel or delta last point
+        #: is cut along (pysupera.kinematics)
         self.last_kinematics = dict(particle_kinematics(parts),
-                                    geant4_trackid=_g4)
+                                    geant4_trackid=_g4,
+                                    parent_row=_par, pdg=np.asarray(parts["pdg"]))
         #: The event's steps, for the instance first/last kinematics
         #: (pysupera.kinematics): the records, the *parts* row that made
         #: each, and which count -- here all of them, there being no readout.
